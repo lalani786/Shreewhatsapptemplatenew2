@@ -81,7 +81,7 @@ function drawMotionFrame(
 ) {
   const smoothProgress = easeInOutCubic(progress);
 
-  // Compute Camera Movement transformation
+  // Compute Camera Movement transformation (bounded to prevent cutting off screenshot content)
   let scale = 1.0;
   let translateX = 0;
   let translateY = 0;
@@ -89,31 +89,33 @@ function drawMotionFrame(
 
   switch (cameraMovement) {
     case "Zoom In":
-      scale = 1.0 + 0.35 * smoothProgress;
+      // Smooth subtle push: keeps text and interface elements completely legible
+      scale = 1.0 + 0.08 * smoothProgress;
       break;
     case "Zoom Out":
-      scale = 1.35 - 0.35 * smoothProgress;
+      // Smooth subtle reveal from 1.08 back to 1.0
+      scale = 1.08 - 0.08 * smoothProgress;
       break;
     case "Pan Left":
-      scale = 1.25;
-      translateX = width * 0.15 * (1 - 2 * smoothProgress);
+      scale = 1.04;
+      translateX = width * 0.02 * (1 - 2 * smoothProgress);
       break;
     case "Pan Right":
-      scale = 1.25;
-      translateX = -width * 0.15 * (1 - 2 * smoothProgress);
+      scale = 1.04;
+      translateX = -width * 0.02 * (1 - 2 * smoothProgress);
       break;
     case "Rotate":
-      scale = 1.15 + 0.1 * Math.sin(progress * Math.PI);
-      rotation = (-2.5 + 5.0 * smoothProgress) * (Math.PI / 180);
+      scale = 1.03;
+      rotation = (-1.0 + 2.0 * smoothProgress) * (Math.PI / 180);
       break;
     case "Tracking Shot":
-      scale = 1.1 + 0.2 * smoothProgress;
-      translateX = -width * 0.08 * (1 - 2 * smoothProgress);
-      translateY = height * 0.04 * Math.sin(progress * Math.PI);
+      scale = 1.03;
+      translateX = -width * 0.015 * (1 - 2 * smoothProgress);
+      translateY = height * 0.01 * Math.sin(progress * Math.PI);
       break;
     case "Static Camera":
     default:
-      scale = 1.02 + 0.03 * Math.sin(progress * Math.PI);
+      scale = 1.0 + 0.012 * Math.sin(progress * Math.PI);
       break;
   }
 
@@ -123,59 +125,90 @@ function drawMotionFrame(
   let saturation = 1.0;
 
   if (motionStyle === "Cinematic") {
-    contrast = 1.08;
-    saturation = 1.05;
-    brightness = 0.98 + 0.05 * Math.sin(progress * Math.PI);
+    contrast = 1.06;
+    saturation = 1.04;
+    brightness = 0.99 + 0.03 * Math.sin(progress * Math.PI);
   } else if (motionStyle === "Product Showcase") {
-    brightness = 1.03;
-    contrast = 1.05;
+    brightness = 1.02;
+    contrast = 1.04;
   } else if (motionStyle === "3D Motion") {
-    scale *= (1 + 0.05 * Math.sin(progress * Math.PI * 2));
+    scale *= (1 + 0.025 * Math.sin(progress * Math.PI * 2));
   } else if (motionStyle === "Slow Motion") {
-    scale = 1.0 + (scale - 1.0) * 0.6;
+    scale = 1.0 + (scale - 1.0) * 0.5;
   }
 
   ctx.save();
   ctx.clearRect(0, 0, width, height);
 
-  // Background fill to prevent any empty edge
-  ctx.fillStyle = "#0a0a0f";
-  ctx.fillRect(0, 0, width, height);
+  const imgAspect = imgW / imgH;
+  const targetAspect = width / height;
+  const isMismatched = Math.abs(imgAspect - targetAspect) > 0.02;
 
-  // Filter effects
+  // 1. Ambient Background Layer (for letterboxed screenshots)
+  if (isMismatched) {
+    ctx.save();
+    // Fill the canvas bounds with blurred, softened ambient background of the image
+    const bgCoverScale = Math.max(width / imgW, height / imgH);
+    ctx.filter = "blur(28px) brightness(0.35) saturate(1.2)";
+    ctx.drawImage(
+      img,
+      (width - imgW * bgCoverScale) / 2,
+      (height - imgH * bgCoverScale) / 2,
+      imgW * bgCoverScale,
+      imgH * bgCoverScale
+    );
+    ctx.restore();
+
+    // Subtle dark gradient wash to ensure crisp, readable foreground
+    ctx.fillStyle = "rgba(10, 12, 20, 0.52)";
+    ctx.fillRect(0, 0, width, height);
+  } else {
+    // Exact aspect ratio matches canvas
+    ctx.fillStyle = "#0a0a0f";
+    ctx.fillRect(0, 0, width, height);
+  }
+
+  // 2. Main Foreground Screenshot Layer (100% UNTOUCHED, UNSTRETCHED, UNCROPPED)
+  ctx.save();
   ctx.filter = `brightness(${brightness}) contrast(${contrast}) saturate(${saturation})`;
-
-  // Apply Camera Center transform
   ctx.translate(width / 2 + translateX, height / 2 + translateY);
   if (rotation !== 0) ctx.rotate(rotation);
   ctx.scale(baseScale * scale, baseScale * scale);
 
-  // Draw image centered
+  // Apply subtle elevation shadow when letterboxed so the screenshot stands out cleanly
+  if (isMismatched) {
+    ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 8;
+  }
+
+  // Draw 100% of the original image centered
   ctx.drawImage(img, -imgW / 2, -imgH / 2, imgW, imgH);
   ctx.restore();
 
-  // Motion Style Ambient Lighting Sweeps
+  // 3. Motion Style Ambient Lighting Sweeps (Subtle studio highlight)
   if (motionStyle === "Product Showcase" || motionStyle === "Professional Advertisement") {
     ctx.save();
     const sweepX = width * (progress * 1.5 - 0.25);
-    const grad = ctx.createLinearGradient(sweepX - 120, 0, sweepX + 120, height);
+    const grad = ctx.createLinearGradient(sweepX - 140, 0, sweepX + 140, height);
     grad.addColorStop(0, "rgba(255, 255, 255, 0)");
-    grad.addColorStop(0.5, "rgba(255, 255, 255, 0.12)");
+    grad.addColorStop(0.5, "rgba(255, 255, 255, 0.08)");
     grad.addColorStop(1, "rgba(255, 255, 255, 0)");
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, width, height);
     ctx.restore();
   }
 
-  // Subtle Cinematic Vignette
+  // 4. Subtle Cinematic Vignette
   if (motionStyle === "Cinematic") {
     ctx.save();
     const radial = ctx.createRadialGradient(
-      width / 2, height / 2, Math.min(width, height) * 0.4,
-      width / 2, height / 2, Math.max(width, height) * 0.75
+      width / 2, height / 2, Math.min(width, height) * 0.45,
+      width / 2, height / 2, Math.max(width, height) * 0.8
     );
     radial.addColorStop(0, "rgba(0, 0, 0, 0)");
-    radial.addColorStop(1, "rgba(0, 0, 0, 0.35)");
+    radial.addColorStop(1, "rgba(0, 0, 0, 0.3)");
     ctx.fillStyle = radial;
     ctx.fillRect(0, 0, width, height);
     ctx.restore();
@@ -281,13 +314,10 @@ export async function generateVideoFromImage(
   const imgAspect = imgW / imgH;
   const targetAspect = width / height;
 
-  // Base scaling to cover canvas
-  let baseScale = 1;
-  if (imgAspect > targetAspect) {
-    baseScale = height / imgH;
-  } else {
-    baseScale = width / imgW;
-  }
+  // Contain scaling: GUARANTEES 100% of the original image/screenshot is preserved without cropping
+  const scaleX = width / imgW;
+  const scaleY = height / imgH;
+  const baseScale = Math.min(scaleX, scaleY);
 
   onProgress?.(15, `Synthesizing ${motionStyle} motion with ${cameraMovement}...`);
 

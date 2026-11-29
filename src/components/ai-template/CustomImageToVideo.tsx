@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import AspectRatioSelector from "@/components/ai-template/AspectRatioSelector";
-import type { ImageAspectRatio } from "@/lib/imageAspectRatio";
+import { IMAGE_ASPECT_RATIOS, type ImageAspectRatio } from "@/lib/imageAspectRatio";
 import {
   UploadCloud,
   Image as ImageIcon,
@@ -21,6 +21,12 @@ import {
   Layers,
   History,
   FileCheck,
+  Maximize2,
+  Minimize2,
+  ZoomIn,
+  ZoomOut,
+  Clipboard,
+  Crop,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -85,10 +91,13 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     sizeKb: number;
     width: number;
     height: number;
+    orientation: "Portrait" | "Landscape" | "Square";
   } | null>(null);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [previewFitMode, setPreviewFitMode] = useState<"fit" | "original">("fit");
+  const [previewZoom, setPreviewZoom] = useState<number>(100);
 
   // Video generation controls
   const [videoPrompt, setVideoPrompt] = useState<string>(
@@ -129,13 +138,33 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     loadHistory();
   }, []);
 
+  // Clipboard paste listener to capture screenshots directly (e.g. Win+Shift+S / PrintScreen)
+  useEffect(() => {
+    const handlePaste = (e: ClipboardEvent) => {
+      if (!e.clipboardData) return;
+      const items = e.clipboardData.items;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith("image/")) {
+          const file = items[i].getAsFile();
+          if (file) {
+            handleFileSelect(file);
+            toast.success("Screenshot captured and loaded from clipboard!");
+            break;
+          }
+        }
+      }
+    };
+    window.addEventListener("paste", handlePaste);
+    return () => window.removeEventListener("paste", handlePaste);
+  }, []);
+
   const loadHistory = async () => {
     const list = await fetchVideoGenerationsHistory();
     setHistoryList(list);
   };
 
   // ---------------------------------------------------------------------------
-  // Image Upload & Validation
+  // Image Upload, Screenshot Capture & Validation
   // ---------------------------------------------------------------------------
   const handleFileSelect = async (file: File) => {
     // Validate file type
@@ -154,23 +183,41 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
 
     setSelectedFile(file);
     setIsUploadingImage(true);
-    setUploadProgress(10);
+    setUploadProgress(15);
+    setPreviewFitMode("fit");
+    setPreviewZoom(100);
 
     try {
-      // Local preview & dimensions extraction
+      // Local preview & genuine natural dimensions extraction
       const objectUrl = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
+        const width = img.naturalWidth || img.width;
+        const height = img.naturalHeight || img.height;
+        const orientation: "Portrait" | "Landscape" | "Square" =
+          height > width * 1.05 ? "Portrait" : width > height * 1.05 ? "Landscape" : "Square";
+
         setImageMetadata({
-          name: file.name,
+          name: file.name.startsWith("blob") ? `Screenshot_${Date.now()}.png` : file.name,
           sizeKb: Math.round(file.size / 1024),
-          width: img.naturalWidth || img.width,
-          height: img.naturalHeight || img.height,
+          width,
+          height,
+          orientation,
         });
+
+        // Set matching aspect ratio automatically if appropriate
+        if (orientation === "Portrait" && aspectRatio !== "9:16") {
+          setAspectRatio("9:16");
+        } else if (orientation === "Landscape" && aspectRatio !== "16:9") {
+          setAspectRatio("16:9");
+        } else if (orientation === "Square" && aspectRatio !== "1:1") {
+          setAspectRatio("1:1");
+        }
+
         setImagePreviewUrl(objectUrl);
         setUploadProgress(100);
         setIsUploadingImage(false);
-        toast.success(`Image uploaded: ${file.name} (${img.naturalWidth}×${img.naturalHeight})`);
+        toast.success(`Image loaded: ${width} × ${height} px (${orientation})`);
       };
       img.onerror = () => {
         setIsUploadingImage(false);
@@ -181,6 +228,30 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
       setIsUploadingImage(false);
       const msg = err instanceof Error ? err.message : String(err);
       toast.error(`Image upload failed: ${msg}`);
+    }
+  };
+
+  const handlePasteScreenshot = async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.read) {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imageType = item.types.find((t) => t.startsWith("image/"));
+          if (imageType) {
+            const blob = await item.getType(imageType);
+            const file = new File([blob], `screenshot_${Date.now()}.${imageType.split("/")[1] || "png"}`, {
+              type: imageType,
+            });
+            await handleFileSelect(file);
+            return;
+          }
+        }
+        toast.info("No screenshot found in clipboard. Press PrintScreen or Win+Shift+S, then press Ctrl+V here.");
+      } else {
+        toast.info("Press Ctrl + V to paste your screenshot directly.");
+      }
+    } catch {
+      toast.info("Press Ctrl + V to paste your screenshot directly.");
     }
   };
 
@@ -196,8 +267,30 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     setSelectedFile(null);
     setImagePreviewUrl("");
     setImageMetadata(null);
+    setPreviewFitMode("fit");
+    setPreviewZoom(100);
     if (fileInputRef.current) fileInputRef.current.value = "";
     toast.info("Image removed");
+  };
+
+  const handleZoomIn = () => {
+    setPreviewZoom((prev) => Math.min(250, prev + 25));
+  };
+
+  const handleZoomOut = () => {
+    setPreviewZoom((prev) => Math.max(25, prev - 25));
+  };
+
+  const handleFitImage = () => {
+    setPreviewFitMode("fit");
+    setPreviewZoom(100);
+    toast.info("Image fitted to preview window");
+  };
+
+  const handleOriginalSize = () => {
+    setPreviewFitMode("original");
+    setPreviewZoom(100);
+    toast.info("Displaying at original 1:1 pixel size");
   };
 
   // ---------------------------------------------------------------------------
@@ -448,60 +541,188 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                   onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
                   onDragLeave={() => setIsDragOver(false)}
                   onDrop={handleDrop}
-                  onClick={() => fileInputRef.current?.click()}
-                  className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all flex flex-col items-center justify-center gap-2 ${
+                  className={`border-2 border-dashed rounded-xl p-8 text-center transition-all flex flex-col items-center justify-center gap-3 ${
                     isDragOver
                       ? "border-primary bg-primary/10 scale-[1.01]"
                       : "border-muted-foreground/25 hover:border-primary/60 hover:bg-muted/40"
                   }`}
                 >
                   <div className="p-3 bg-primary/10 rounded-full text-primary">
-                    <UploadCloud className="h-6 w-6" />
+                    <UploadCloud className="h-7 w-7" />
                   </div>
-                  <div className="space-y-0.5">
-                    <p className="text-sm font-medium">Click or Drag & Drop Image Here</p>
-                    <p className="text-xs text-muted-foreground">
-                      JPG, JPEG, PNG, or WEBP from local PC or mobile camera
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-foreground">Upload or Capture Screenshot Image</p>
+                    <p className="text-xs text-muted-foreground max-w-sm">
+                      Select JPG, JPEG, PNG, or WEBP from your computer/mobile, or press <kbd className="px-1.5 py-0.5 text-[11px] font-mono bg-muted border rounded">Ctrl+V</kbd> to paste a captured screenshot.
                     </p>
                   </div>
-                  <Button type="button" size="sm" variant="secondary" className="mt-2 text-xs">
-                    Choose Image File
-                  </Button>
+                  <div className="flex items-center gap-2 pt-1 flex-wrap justify-center">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="text-xs gap-1.5 font-medium shadow-xs"
+                    >
+                      <ImageIcon className="h-3.5 w-3.5" />
+                      Browse Image File
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handlePasteScreenshot}
+                      className="text-xs gap-1.5"
+                    >
+                      <Clipboard className="h-3.5 w-3.5" />
+                      Paste Screenshot (Ctrl+V)
+                    </Button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-3">
-                  <div className="flex items-center gap-3 p-3 rounded-lg border bg-muted/30">
-                    <div className="relative h-16 w-16 rounded-md overflow-hidden border bg-background shrink-0">
-                      <img src={imagePreviewUrl} alt="Uploaded preview" className="h-full w-full object-contain" />
-                    </div>
-                    <div className="flex-1 min-w-0 text-xs space-y-0.5">
+                  {/* Image Metadata & Framing Bar */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg border bg-muted/30 text-xs">
+                    <div className="min-w-0">
                       <p className="font-semibold text-foreground truncate">{imageMetadata?.name || "Uploaded Image"}</p>
-                      <p className="text-muted-foreground text-[11px]">
-                        Size: <span className="font-mono">{imageMetadata?.sizeKb || 0} KB</span> • Dimensions:{" "}
-                        <span className="font-mono">{imageMetadata?.width} × {imageMetadata?.height}</span>
+                      <p className="text-muted-foreground text-[11px] flex items-center gap-2 mt-0.5">
+                        <span>Size: <strong className="font-mono text-foreground">{imageMetadata?.sizeKb || 0} KB</strong></span>
+                        <span>•</span>
+                        <span>Original: <strong className="font-mono text-foreground">{imageMetadata?.width} × {imageMetadata?.height} px</strong></span>
+                        <span>•</span>
+                        <span className="text-emerald-500 font-medium">{imageMetadata?.orientation}</span>
                       </p>
-                      <div className="flex items-center gap-1.5 pt-1">
+                    </div>
+                    <div className="flex items-center gap-1.5 self-start sm:self-center">
+                      <Badge variant="outline" className="text-[10px] font-mono border-purple-500/30 text-purple-400 bg-purple-500/10">
+                        Target: {IMAGE_ASPECT_RATIOS[aspectRatio].label}
+                      </Badge>
+                      <Badge variant="outline" className="text-[10px] border-emerald-500/30 text-emerald-400 bg-emerald-500/10">
+                        Zero Crop (Contain)
+                      </Badge>
+                    </div>
+                  </div>
+
+                  {/* Preview Toolbar with Zoom & Fit Options */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-muted/40 border">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={previewFitMode === "fit" && previewZoom === 100 ? "secondary" : "outline"}
+                        onClick={handleFitImage}
+                        className="h-7 text-xs px-2.5 gap-1 font-medium"
+                        title="Fit entire image inside preview area without cropping"
+                      >
+                        <Maximize2 className="h-3 w-3" />
+                        Fit to Screen
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={previewFitMode === "original" && previewZoom === 100 ? "secondary" : "outline"}
+                        onClick={handleOriginalSize}
+                        className="h-7 text-xs px-2.5 gap-1 font-medium"
+                        title="Display at natural 100% pixel dimensions"
+                      >
+                        <Minimize2 className="h-3 w-3" />
+                        Original Size (1:1)
+                      </Button>
+                      <div className="flex items-center gap-1 border rounded px-1 py-0.5 bg-background">
                         <Button
                           type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-6 text-[11px] px-2"
-                          onClick={() => fileInputRef.current?.click()}
-                        >
-                          <RefreshCw className="h-3 w-3 mr-1" />
-                          Replace Image
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
+                          size="icon"
                           variant="ghost"
-                          className="h-6 text-[11px] px-2 text-destructive hover:bg-destructive/10"
-                          onClick={handleRemoveImage}
+                          onClick={handleZoomOut}
+                          disabled={previewZoom <= 25}
+                          className="h-5 w-5 text-muted-foreground hover:text-foreground"
+                          title="Reduce display size"
                         >
-                          <Trash2 className="h-3 w-3 mr-1" />
-                          Remove
+                          <ZoomOut className="h-3 w-3" />
+                        </Button>
+                        <span className="text-[11px] font-mono w-10 text-center select-none">{previewZoom}%</span>
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          onClick={handleZoomIn}
+                          disabled={previewZoom >= 250}
+                          className="h-5 w-5 text-muted-foreground hover:text-foreground"
+                          title="Enlarge display size"
+                        >
+                          <ZoomIn className="h-3 w-3" />
                         </Button>
                       </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs px-2 gap-1"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <RefreshCw className="h-3 w-3 mr-0.5" />
+                        Replace
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 text-xs px-2 text-destructive hover:bg-destructive/10 gap-1"
+                        onClick={handleRemoveImage}
+                      >
+                        <Trash2 className="h-3 w-3 mr-0.5" />
+                        Remove
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Responsive Complete Image Preview Viewport */}
+                  <div className="relative rounded-xl border bg-slate-950 overflow-hidden min-h-[300px] max-h-[500px] flex items-center justify-center p-3 select-none">
+                    {/* Subtle grid background to clearly delineate transparent or edge-to-edge images */}
+                    <div
+                      className="absolute inset-0 opacity-15 pointer-events-none"
+                      style={{
+                        backgroundImage:
+                          "radial-gradient(circle at 1px 1px, rgba(255,255,255,0.2) 1px, transparent 0)",
+                        backgroundSize: "16px 16px",
+                      }}
+                    />
+
+                    {/* Centered Image Container with 100% uncropped display */}
+                    <div className="w-full h-full flex items-center justify-center overflow-auto max-h-[460px] p-1">
+                      <img
+                        src={imagePreviewUrl}
+                        alt="Original Uploaded Source"
+                        className={`transition-all duration-200 select-none shadow-2xl rounded ${
+                          previewFitMode === "fit"
+                            ? "max-w-full max-h-[450px] object-contain"
+                            : "object-contain"
+                        }`}
+                        style={{
+                          transform: `scale(${previewZoom / 100})`,
+                          transformOrigin: "center center",
+                          maxWidth: previewFitMode === "fit" ? "100%" : undefined,
+                          maxHeight: previewFitMode === "fit" ? "450px" : undefined,
+                        }}
+                      />
+                    </div>
+
+                    {/* Corner Metadata Badges */}
+                    <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 pointer-events-none">
+                      <Badge variant="secondary" className="bg-black/80 text-white backdrop-blur text-[10px] font-mono border-white/10">
+                        {imageMetadata?.width} × {imageMetadata?.height} px
+                      </Badge>
+                      <Badge variant="outline" className="bg-black/60 text-emerald-400 border-emerald-500/30 text-[10px]">
+                        {imageMetadata?.orientation}
+                      </Badge>
+                    </div>
+
+                    <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5 pointer-events-none">
+                      <Badge variant="secondary" className="bg-black/80 text-white backdrop-blur text-[10px] font-mono border-white/10">
+                        Output: {IMAGE_ASPECT_RATIOS[aspectRatio].label}
+                      </Badge>
                     </div>
                   </div>
                 </div>
@@ -753,19 +974,30 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                     className="h-full w-full object-contain"
                   />
                 ) : imagePreviewUrl ? (
-                  <div className="relative h-full w-full flex items-center justify-center group">
+                  <div className="relative h-full w-full flex items-center justify-center p-2 group">
                     <img
                       src={imagePreviewUrl}
                       alt="Source input"
-                      className="h-full w-full object-contain opacity-70 group-hover:opacity-90 transition-opacity"
+                      className="max-h-full max-w-full object-contain shadow-md rounded"
                     />
-                    <div className="absolute inset-0 bg-black/40 flex flex-col items-center justify-center text-center p-4">
-                      <div className="p-3 bg-primary/20 backdrop-blur-md rounded-full text-white mb-2">
-                        <Play className="h-6 w-6 fill-white" />
-                      </div>
-                      <p className="text-xs font-semibold text-white">Ready to Generate Video</p>
-                      <p className="text-[11px] text-white/75 mt-0.5">
-                        Click "Generate Video from Image" on the left
+                    <div className="absolute top-2.5 left-2.5 pointer-events-none">
+                      <Badge variant="secondary" className="bg-black/80 text-white backdrop-blur text-[10px] font-mono border-white/10">
+                        {IMAGE_ASPECT_RATIOS[aspectRatio].label} Canvas (Letterboxed)
+                      </Badge>
+                    </div>
+                    <div className="absolute inset-0 bg-black/30 hover:bg-black/40 transition-colors flex flex-col items-center justify-center text-center p-4">
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={handleGenerateVideo}
+                        disabled={isGenerating}
+                        className="bg-primary hover:bg-primary/90 text-primary-foreground shadow-lg gap-1.5 text-xs font-semibold"
+                      >
+                        <Play className="h-4 w-4 fill-current" />
+                        Generate Video from Screenshot
+                      </Button>
+                      <p className="text-[11px] text-white/80 mt-1.5 font-medium drop-shadow">
+                        100% full original image preserved without cropping
                       </p>
                     </div>
                   </div>
@@ -871,7 +1103,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                       <img
                         src={item.original_image_url}
                         alt="Original"
-                        className="h-12 w-12 rounded object-cover border"
+                        className="h-12 w-12 rounded object-contain bg-background border"
                       />
                       <div className="flex-1 min-w-0 text-xs">
                         <p className="font-semibold truncate text-[11px]">{item.video_prompt || "Video"}</p>

@@ -6,22 +6,26 @@ export const IMAGE_ASPECT_RATIOS: Record<
     label: string;
     width: number;
     height: number;
+    description: string;
   }
 > = {
   "9:16": {
-    label: "Portrait (9:16)",
+    label: "9:16 Portrait",
     width: 1080,
     height: 1920,
+    description: "Reels / Shorts / TikTok",
   },
   "16:9": {
-    label: "Landscape (16:9)",
+    label: "16:9 Landscape",
     width: 1920,
     height: 1080,
+    description: "YouTube / Desktop / TV",
   },
   "1:1": {
-    label: "Square (1:1)",
+    label: "1:1 Square",
     width: 1080,
     height: 1080,
+    description: "Feed / Square Post",
   },
 };
 
