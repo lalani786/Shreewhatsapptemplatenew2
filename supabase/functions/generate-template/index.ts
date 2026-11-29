@@ -1,6 +1,29 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.93.0";
 
+type ImageAspectRatio = "9:16" | "16:9" | "1:1";
+
+const IMAGE_ASPECT_RATIOS: Record<
+  ImageAspectRatio,
+  { width: number; height: number }
+> = {
+  "9:16": { width: 1080, height: 1920 },
+  "16:9": { width: 1920, height: 1080 },
+  "1:1": { width: 1080, height: 1080 },
+};
+
+function isImageAspectRatio(value: unknown): value is ImageAspectRatio {
+  return value === "9:16" || value === "16:9" || value === "1:1";
+}
+
+function getImageProviderDimensions(
+  aspectRatio: ImageAspectRatio,
+): { width: number; height: number } {
+  if (aspectRatio === "9:16") return { width: 576, height: 1024 };
+  if (aspectRatio === "16:9") return { width: 1024, height: 576 };
+  return { width: 1024, height: 1024 };
+}
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -10,6 +33,7 @@ const corsHeaders = {
 async function generateWithLovableAI(
   imagePrompt: string,
   apiKey: string,
+  aspectRatio: ImageAspectRatio,
 ): Promise<string> {
   const response = await fetch(
     "https://ai.gateway.lovable.dev/v1/chat/completions",
@@ -23,6 +47,7 @@ async function generateWithLovableAI(
         model: "google/gemini-2.5-flash-image",
         messages: [{ role: "user", content: imagePrompt }],
         modalities: ["image", "text"],
+        image_config: { aspect_ratio: aspectRatio },
       }),
     },
   );
@@ -39,12 +64,47 @@ async function generateWithLovableAI(
   return imageUrl;
 }
 
+async function generateWithGemini(
+  imagePrompt: string,
+  apiKey: string,
+  aspectRatio: ImageAspectRatio,
+): Promise<string> {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: imagePrompt }] }],
+        generationConfig: {
+          responseModalities: ["TEXT", "IMAGE"],
+          imageConfig: { aspectRatio },
+        },
+      }),
+    },
+  );
+
+  if (!response.ok) {
+    const errorText = (await response.text()).slice(0, 180);
+    throw new Error(`Gemini image generation failed (${response.status}): ${errorText}`);
+  }
+
+  const data = await response.json();
+  const imagePart = data.candidates?.[0]?.content?.parts?.find(
+    (part: { inlineData?: { data?: string } }) => part.inlineData?.data,
+  );
+  if (!imagePart?.inlineData?.data) throw new Error("No image generated from Gemini");
+  return `data:${imagePart.inlineData.mimeType || "image/png"};base64,${imagePart.inlineData.data}`;
+}
+
 async function generateWithStability(
   imagePrompt: string,
   apiKey: string,
+  aspectRatio: ImageAspectRatio,
 ): Promise<string> {
   // Stability hard limit: 2000 chars
   const safePrompt = imagePrompt.length > 1900 ? imagePrompt.slice(0, 1900) : imagePrompt;
+  const { width, height } = getImageProviderDimensions(aspectRatio);
   const response = await fetch(
     "https://api.stability.ai/v1/generation/stable-diffusion-xl-1024-v1-0/text-to-image",
     {
@@ -57,8 +117,8 @@ async function generateWithStability(
       body: JSON.stringify({
         text_prompts: [{ text: safePrompt, weight: 1 }],
         cfg_scale: 7,
-        height: 1024,
-        width: 1024,
+        height,
+        width,
         steps: 30,
         samples: 1,
       }),
@@ -81,16 +141,20 @@ async function generateWithStability(
   return `data:image/png;base64,${base64}`;
 }
 
-async function generateWithPollinations(imagePrompt: string): Promise<string> {
+async function generateWithPollinations(
+  imagePrompt: string,
+  aspectRatio: ImageAspectRatio,
+): Promise<string> {
   // Pollinations AI — free, no API key required.
   // Without an auth token, "flux" silently falls back to "sana". We enable
   // enhance=true (LLM prompt expansion) and pass a referrer so results better
   // reflect the user's text input.
   const safePrompt = imagePrompt.length > 1900 ? imagePrompt.slice(0, 1900) : imagePrompt;
   const seed = Math.floor(Math.random() * 1_000_000);
+  const { width, height } = IMAGE_ASPECT_RATIOS[aspectRatio];
   const params = new URLSearchParams({
-    width: "1024",
-    height: "1024",
+    width: String(width),
+    height: String(height),
     nologo: "true",
     enhance: "true",
     nofeed: "true",
@@ -136,51 +200,94 @@ async function generateWithPollinations(imagePrompt: string): Promise<string> {
   }
 }
 
-const NVIDIA_STANDARD_ENDPOINTS = [
+type NvidiaImageResponse = {
+  image?: string;
+  artifacts?: Array<{ base64?: string }>;
+};
+
+type NvidiaImageEndpoint = {
+  name: string;
+  url: string;
+  supportedRatios: ImageAspectRatio[];
+  buildBody: (prompt: string, aspectRatio: ImageAspectRatio) => Record<string, unknown>;
+  extract: (data: NvidiaImageResponse) => string | undefined;
+};
+
+const NVIDIA_STANDARD_ENDPOINTS: NvidiaImageEndpoint[] = [
   {
     name: "flux.1-schnell",
     url: "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell",
-    body: { prompt: "", width: 1024, height: 1024, steps: 4 } as any,
-    buildBody: (p: string) => ({ prompt: p, width: 1024, height: 1024, steps: 4 }),
-    extract: (d: any) => d?.artifacts?.[0]?.base64 || d?.image,
+    supportedRatios: ["1:1"] as ImageAspectRatio[],
+    buildBody: (p: string, aspectRatio: ImageAspectRatio) => ({
+      prompt: p,
+      ...getImageProviderDimensions(aspectRatio),
+      steps: 4,
+    }),
+    extract: (d: NvidiaImageResponse) => d.artifacts?.[0]?.base64 || d.image,
   },
   {
     name: "sdxl-turbo",
     url: "https://ai.api.nvidia.com/v1/genai/stabilityai/sdxl-turbo",
-    buildBody: (p: string) => ({ text_prompts: [{ text: p, weight: 1 }], width: 1024, height: 1024, steps: 4, seed: 0 }),
-    extract: (d: any) => d?.artifacts?.[0]?.base64 || d?.image,
+    supportedRatios: ["9:16", "16:9", "1:1"] as ImageAspectRatio[],
+    buildBody: (p: string, aspectRatio: ImageAspectRatio) => ({
+      text_prompts: [{ text: p, weight: 1 }],
+      ...getImageProviderDimensions(aspectRatio),
+      steps: 4,
+      seed: 0,
+    }),
+    extract: (d: NvidiaImageResponse) => d.artifacts?.[0]?.base64 || d.image,
   },
   {
     name: "stable-diffusion-3-medium",
     url: "https://ai.api.nvidia.com/v1/genai/stabilityai/stable-diffusion-3-medium",
-    buildBody: (p: string) => ({ prompt: p, cfg_scale: 5, aspect_ratio: "1:1", seed: 0, steps: 50, negative_prompt: "" }),
-    extract: (d: any) => d?.image || d?.artifacts?.[0]?.base64,
+    supportedRatios: ["9:16", "16:9", "1:1"] as ImageAspectRatio[],
+    buildBody: (p: string, aspectRatio: ImageAspectRatio) => ({
+      prompt: p,
+      cfg_scale: 5,
+      aspect_ratio: aspectRatio,
+      seed: 0,
+      steps: 50,
+      negative_prompt: "",
+    }),
+    extract: (d: NvidiaImageResponse) => d.image || d.artifacts?.[0]?.base64,
   },
 ];
 
-const NVIDIA_COSMOS_ENDPOINTS = [
+const NVIDIA_COSMOS_ENDPOINTS: NvidiaImageEndpoint[] = [
   {
     name: "cosmos-predict1-7b-text2image",
     url: "https://ai.api.nvidia.com/v1/genai/nvidia/cosmos-predict1-7b-text2image",
-    buildBody: (p: string) => ({ prompt: p, width: 1024, height: 1024, seed: 0 }),
-    extract: (d: any) => d?.image || d?.artifacts?.[0]?.base64,
+    supportedRatios: ["9:16", "16:9", "1:1"] as ImageAspectRatio[],
+    buildBody: (p: string, aspectRatio: ImageAspectRatio) => ({
+      prompt: p,
+      ...getImageProviderDimensions(aspectRatio),
+      seed: 0,
+    }),
+    extract: (d: NvidiaImageResponse) => d.image || d.artifacts?.[0]?.base64,
   },
   {
     name: "cosmos-1.0-diffusion-7b-text2image",
     url: "https://ai.api.nvidia.com/v1/genai/nvidia/cosmos-1.0-diffusion-7b-text2image",
-    buildBody: (p: string) => ({ prompt: p, width: 1024, height: 1024, seed: 0 }),
-    extract: (d: any) => d?.image || d?.artifacts?.[0]?.base64,
+    supportedRatios: ["9:16", "16:9", "1:1"] as ImageAspectRatio[],
+    buildBody: (p: string, aspectRatio: ImageAspectRatio) => ({
+      prompt: p,
+      ...getImageProviderDimensions(aspectRatio),
+      seed: 0,
+    }),
+    extract: (d: NvidiaImageResponse) => d.image || d.artifacts?.[0]?.base64,
   },
 ];
 
 async function generateWithNvidiaEndpoints(
   imagePrompt: string,
   apiKey: string,
-  endpoints: typeof NVIDIA_STANDARD_ENDPOINTS,
+  endpoints: NvidiaImageEndpoint[],
   label: string,
+  aspectRatio: ImageAspectRatio,
 ): Promise<string> {
   let lastErr = "";
   for (const ep of endpoints) {
+    if (!ep.supportedRatios.includes(aspectRatio)) continue;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 25000);
     try {
@@ -191,7 +298,7 @@ async function generateWithNvidiaEndpoints(
           "Content-Type": "application/json",
           Accept: "application/json",
         },
-        body: JSON.stringify(ep.buildBody(imagePrompt)),
+        body: JSON.stringify(ep.buildBody(imagePrompt, aspectRatio)),
         signal: controller.signal,
       });
       if (response.status === 401) throw new Error("Invalid NVIDIA API key. Update it in API Setup.");
@@ -225,21 +332,31 @@ async function generateWithNvidiaEndpoints(
   throw new Error(`No accessible ${label} image model was available (${lastErr}).`);
 }
 
-async function generateWithNvidia(imagePrompt: string, apiKey: string): Promise<string> {
-  return generateWithNvidiaEndpoints(imagePrompt, apiKey, NVIDIA_STANDARD_ENDPOINTS, "NVIDIA");
+async function generateWithNvidia(
+  imagePrompt: string,
+  apiKey: string,
+  aspectRatio: ImageAspectRatio,
+): Promise<string> {
+  return generateWithNvidiaEndpoints(imagePrompt, apiKey, NVIDIA_STANDARD_ENDPOINTS, "NVIDIA", aspectRatio);
 }
 
-async function generateWithCosmos(imagePrompt: string, apiKey: string): Promise<string> {
-  return generateWithNvidiaEndpoints(imagePrompt, apiKey, NVIDIA_COSMOS_ENDPOINTS, "NVIDIA Cosmos");
+async function generateWithCosmos(
+  imagePrompt: string,
+  apiKey: string,
+  aspectRatio: ImageAspectRatio,
+): Promise<string> {
+  return generateWithNvidiaEndpoints(imagePrompt, apiKey, NVIDIA_COSMOS_ENDPOINTS, "NVIDIA Cosmos", aspectRatio);
 }
 
 
 async function generateWithLeonardo(
   imagePrompt: string,
   apiKey: string,
+  aspectRatio: ImageAspectRatio,
 ): Promise<string> {
   // Leonardo hard limit: 1500 chars
   const safePrompt = imagePrompt.length > 1450 ? imagePrompt.slice(0, 1450) : imagePrompt;
+  const { width, height } = getImageProviderDimensions(aspectRatio);
   const createResponse = await fetch(
     "https://cloud.leonardo.ai/api/rest/v1/generations",
     {
@@ -252,8 +369,8 @@ async function generateWithLeonardo(
       body: JSON.stringify({
         prompt: safePrompt,
         modelId: "6b645e3a-d64f-4341-a6d8-7a3690fbf042",
-        width: 1024,
-        height: 1024,
+        width,
+        height,
         num_images: 1,
       }),
     },
@@ -336,6 +453,7 @@ serve(async (req) => {
       context,
       imagePrompt,
       imageProvider,
+      aspectRatio,
       textProvider,
       videoDuration,
       videoAspectRatio,
@@ -347,9 +465,15 @@ serve(async (req) => {
 
     // Handle image generation request
     if (type === "generate_image") {
+      if (aspectRatio !== undefined && !isImageAspectRatio(aspectRatio)) {
+        throw new Error("Unsupported aspect ratio. Choose 9:16, 16:9, or 1:1.");
+      }
+      const requestedAspectRatio: ImageAspectRatio = aspectRatio ?? "1:1";
       console.log(
         "Generating image with provider:",
         imageProvider,
+        "aspect ratio:",
+        requestedAspectRatio,
         "prompt:",
         imagePrompt?.substring(0, 100),
       );
@@ -362,25 +486,30 @@ serve(async (req) => {
         switch (imageProvider) {
           case "stability": {
             const apiKey = await getUserApiKey(req, "stability_api_key");
-            imageUrl = await generateWithStability(imagePrompt, apiKey);
+            imageUrl = await generateWithStability(imagePrompt, apiKey, requestedAspectRatio);
+            break;
+          }
+          case "gemini": {
+            const apiKey = await getUserApiKey(req, "gemini_api_key");
+            imageUrl = await generateWithGemini(imagePrompt, apiKey, requestedAspectRatio);
             break;
           }
           case "leonardo": {
             const apiKey = await getUserApiKey(req, "leonardo_api_key");
-            imageUrl = await generateWithLeonardo(imagePrompt, apiKey);
+            imageUrl = await generateWithLeonardo(imagePrompt, apiKey, requestedAspectRatio);
             break;
           }
           case "nvidia": {
             const apiKey = await getUserApiKey(req, "nvidia_api_key");
             try {
-              imageUrl = await generateWithNvidia(imagePrompt, apiKey);
+              imageUrl = await generateWithNvidia(imagePrompt, apiKey, requestedAspectRatio);
             } catch (nvidiaError) {
               const nvidiaMessage = nvidiaError instanceof Error ? nvidiaError.message : String(nvidiaError);
               if (nvidiaMessage.includes("Invalid NVIDIA") || nvidiaMessage.includes("not configured") || nvidiaMessage.includes("Unauthorized")) {
                 throw nvidiaError;
               }
               console.warn("NVIDIA unavailable, falling back to Pollinations:", nvidiaMessage);
-              imageUrl = await generateWithPollinations(imagePrompt);
+              imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
               providerUsed = "pollinations";
               warning = "NVIDIA image models are not enabled or timed out, so Pollinations AI was used as fallback.";
             }
@@ -397,30 +526,30 @@ serve(async (req) => {
 
               if (apiKey) {
                 try {
-                  imageUrl = await generateWithCosmos(imagePrompt, apiKey);
+                  imageUrl = await generateWithCosmos(imagePrompt, apiKey, requestedAspectRatio);
                   providerUsed = "cosmos";
                 } catch (cosmosError) {
                   console.warn("Cosmos NIM cloud endpoint not available, trying NVIDIA FLUX:", cosmosError);
                   try {
-                    imageUrl = await generateWithNvidia(imagePrompt, apiKey);
+                    imageUrl = await generateWithNvidia(imagePrompt, apiKey, requestedAspectRatio);
                     providerUsed = "nvidia";
                     warning = "NVIDIA Cosmos NIM requires self-hosted deployment; generated high-resolution frame using NVIDIA FLUX.1.";
                   } catch (fluxErr) {
                     console.warn("NVIDIA FLUX also failed, falling back to Pollinations:", fluxErr);
-                    imageUrl = await generateWithPollinations(imagePrompt);
+                    imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
                     providerUsed = "pollinations";
                     warning = "NVIDIA endpoints unavailable; generated frame using Pollinations AI.";
                   }
                 }
               } else {
                 console.warn("No NVIDIA API key configured, using Pollinations AI for Cosmos frame");
-                imageUrl = await generateWithPollinations(imagePrompt);
+                imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
                 providerUsed = "pollinations";
                 warning = "NVIDIA API key not configured; generated frame using Pollinations AI.";
               }
-            } catch (err: any) {
+            } catch (err: unknown) {
               console.warn("Cosmos generation fallback triggered:", err);
-              imageUrl = await generateWithPollinations(imagePrompt);
+              imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
               providerUsed = "pollinations";
               warning = "Generated frame using Pollinations AI fallback.";
             }
@@ -432,13 +561,13 @@ serve(async (req) => {
             try {
               const apiKey = await getUserApiKey(req, "nvidia_api_key");
               try {
-                imageUrl = await generateWithNvidia(imagePrompt, apiKey);
+                imageUrl = await generateWithNvidia(imagePrompt, apiKey, requestedAspectRatio);
                 providerUsed = "nvidia";
                 done = true;
               } catch (e) {
                 console.warn("Auto: NVIDIA failed, trying Cosmos:", e instanceof Error ? e.message : e);
                 try {
-                  imageUrl = await generateWithCosmos(imagePrompt, apiKey);
+                  imageUrl = await generateWithCosmos(imagePrompt, apiKey, requestedAspectRatio);
                   providerUsed = "cosmos";
                   done = true;
                 } catch (e2) {
@@ -450,7 +579,7 @@ serve(async (req) => {
             }
             if (!done) {
               try {
-                imageUrl = await generateWithPollinations(imagePrompt);
+                imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
                 providerUsed = "pollinations";
                 done = true;
               } catch (e) {
@@ -459,10 +588,10 @@ serve(async (req) => {
             }
             if (!done) {
               if (LOVABLE_API_KEY) {
-                imageUrl = await generateWithLovableAI(imagePrompt, LOVABLE_API_KEY);
+                imageUrl = await generateWithLovableAI(imagePrompt, LOVABLE_API_KEY, requestedAspectRatio);
                 providerUsed = "lovable_ai";
               } else {
-                imageUrl = await generateWithPollinations(imagePrompt);
+                imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
                 providerUsed = "pollinations";
               }
             }
@@ -472,23 +601,26 @@ serve(async (req) => {
             break;
           }
           case "pollinations": {
-            imageUrl = await generateWithPollinations(imagePrompt);
+            imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
             providerUsed = "pollinations";
             break;
           }
-          default: {
+          case "lovable_ai":
+          case undefined: {
             if (LOVABLE_API_KEY) {
-              imageUrl = await generateWithLovableAI(
-                imagePrompt,
-                LOVABLE_API_KEY,
-              );
+              imageUrl = await generateWithLovableAI(imagePrompt, LOVABLE_API_KEY, requestedAspectRatio);
               providerUsed = "lovable_ai";
             } else {
-              imageUrl = await generateWithPollinations(imagePrompt);
+              imageUrl = await generateWithPollinations(imagePrompt, requestedAspectRatio);
               providerUsed = "pollinations";
               warning = "Lovable AI not configured; generated using Pollinations AI.";
             }
             break;
+          }
+          default: {
+            throw new Error(
+              `Image provider "${imageProvider}" is not configured for image generation. Choose Gemini, Stability, Leonardo, NVIDIA, Pollinations, or Shree AI Engine.`,
+            );
           }
         }
 

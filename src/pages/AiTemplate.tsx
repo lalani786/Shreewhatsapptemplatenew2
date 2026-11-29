@@ -45,7 +45,13 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 const CustomImageToVideo = lazy(() => import("@/components/ai-template/CustomImageToVideo"));
+import AspectRatioSelector from "@/components/ai-template/AspectRatioSelector";
 import { optimizeMarketingImagePrompt } from "@/lib/promptOptimizer";
+import {
+  hasExactImageAspectRatio,
+  IMAGE_ASPECT_RATIOS,
+  type ImageAspectRatio,
+} from "@/lib/imageAspectRatio";
 import DirectSocialPostDialog from "@/components/social/DirectSocialPostDialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -75,7 +81,6 @@ import {
   generateNvidiaChatCompletion,
   getStoredNvidiaApiKey,
 } from "@/lib/nvidiaAccess";
-import { generateNvidiaImage } from "@/lib/nvidiaService";
 import {
   loadPollinationsApiKeyFromSupabase,
   getStoredPollinationsApiKey,
@@ -99,6 +104,7 @@ type ContentType = "poster" | "prompt_only" | "video" | "custom_video";
 type ImageProvider =
   | "auto"
   | "lovable_ai"
+  | "gemini"
   | "pollinations"
   | "stability"
   | "leonardo"
@@ -125,6 +131,7 @@ const imageProviders: ImageProviderOption[] = [
   { id: "stability", label: "Stability AI", keyName: "stability_api_key", description: "SDXL / SD3 commercial images" },
   { id: "cosmos", label: "NVIDIA Cosmos", keyName: "nvidia_api_key", description: "NVIDIA Cosmos foundation model" },
   { id: "leonardo", label: "Leonardo AI", keyName: "leonardo_api_key", description: "Creative images" },
+  { id: "gemini", label: "Google Gemini Image", keyName: "gemini_api_key", description: "Gemini image generation with native aspect ratio control" },
   { id: "lovable_ai", label: "Shree AI Engine", keyName: "", description: "Built-in AI (Gemini)" },
 ];
 
@@ -137,11 +144,12 @@ interface PollinationsAbResult {
 }
 
 /** Controlled dimensions for the Pollinations request (no provider defaults). */
-function getPollinationsDimensions(platform?: string, videoAspect?: VideoAspectRatio): { width: number; height: number; aspectRatio: string } {
-  if (videoAspect) {
-    if (videoAspect === "16:9") return { width: 1920, height: 1080, aspectRatio: "16:9" };
-    if (videoAspect === "9:16") return { width: 1080, height: 1920, aspectRatio: "9:16" };
-    return { width: 1080, height: 1080, aspectRatio: "1:1" };
+function getPollinationsDimensions(platform?: string, selectedAspectRatio?: ImageAspectRatio): { width: number; height: number; aspectRatio: string } {
+  if (selectedAspectRatio) {
+    return {
+      ...IMAGE_ASPECT_RATIOS[selectedAspectRatio],
+      aspectRatio: selectedAspectRatio,
+    };
   }
   const landscape = platform === "facebook" || platform === "linkedin" || platform === "x";
   return landscape
@@ -248,7 +256,8 @@ export default function AiTemplate() {
 
   // Video Configuration & Multilingual Voiceover State
   const [videoDuration, setVideoDuration] = useState<VideoDuration>(15);
-  const [videoAspectRatio, setVideoAspectRatio] = useState<VideoAspectRatio>("9:16");
+  const [videoAspectRatio, setVideoAspectRatio] = useState<VideoAspectRatio>("1:1");
+  const [generatedImageDimensions, setGeneratedImageDimensions] = useState<{ width: number; height: number } | null>(null);
   const [videoQuality, setVideoQuality] = useState<VideoQuality>("1080p");
   const [voiceoverLanguage, setVoiceoverLanguage] = useState<string>("hi-IN");
   const [voiceGender, setVoiceGender] = useState<"male" | "female">("female");
@@ -379,6 +388,7 @@ export default function AiTemplate() {
       { id: "stability", key: "stability_api_key" },
       { id: "leonardo", key: "leonardo_api_key" },
       { id: "pollinations", key: "pollinations_api_key" },
+      { id: "gemini", key: "gemini_api_key" },
     ];
     const available = externalProviders.find(p => availableKeys[p.key]);
     if (available) {
@@ -500,9 +510,12 @@ export default function AiTemplate() {
 
   const handleAspectRatioChange = (newRatio: VideoAspectRatio) => {
     setVideoAspectRatio(newRatio);
+    setGeneratedImageDimensions(null);
+    setGeneratedVideoBlob(null);
+    setGeneratedVideoUrl(null);
     // Synchronize aspect ratio in imagePrompt if already generated
     setGeneratedContent((prev) => {
-      if (!prev.imagePrompt) return prev;
+      if (!prev.imagePrompt) return { ...prev, generatedImage: "" };
       let updated = prev.imagePrompt;
       const newCfg = VIDEO_ASPECT_RATIOS[newRatio];
       const newLabel = `${newCfg.label} (${newCfg.width}x${newCfg.height})`;
@@ -517,9 +530,9 @@ export default function AiTemplate() {
       if (!updated.includes(newCfg.id)) {
         updated += `, aspect ratio ${newLabel}`;
       }
-      return { ...prev, imagePrompt: updated };
+      return { ...prev, imagePrompt: updated, generatedImage: "" };
     });
-    toast.info(`Aspect ratio switched to ${VIDEO_ASPECT_RATIOS[newRatio].name}`);
+    toast.info(`Aspect ratio switched to ${IMAGE_ASPECT_RATIOS[newRatio].label}. Generate a new image to use this ratio.`);
   };
 
   const handlePreviewVoiceover = async () => {
@@ -1431,7 +1444,23 @@ export default function AiTemplate() {
       let imageUrl = generatedContent.generatedImage;
       if (!imageUrl) {
         toast.info("Generating initial product frame first...");
-        const { width: reqW, height: reqH } = getVideoDimensions(videoAspectRatio, "720p");
+        const { width: reqW, height: reqH } = IMAGE_ASPECT_RATIOS[videoAspectRatio];
+        const generateImageWithProvider = async (provider: ImageProvider) => {
+          const response = await supabase.functions.invoke("generate-template", {
+            body: {
+              type: "generate_image",
+              imagePrompt: generatedContent.imagePrompt || `${formData.businessType} ${formData.occasion} commercial promo background`,
+              imageProvider: provider,
+              aspectRatio: videoAspectRatio,
+            },
+          });
+          if (response.error) throw response.error;
+          if (response.data?.error) throw new Error(response.data.error);
+          if (!response.data?.imageUrl) throw new Error(`${provider} did not return an image.`);
+          await acceptGeneratedImage(response.data.imageUrl, response.data.provider || provider);
+          return response.data.imageUrl as string;
+        };
+
         if (imageProvider === "pollinations" || imageProvider === "auto") {
           try {
             const res = await generatePollinationsImage({
@@ -1443,53 +1472,31 @@ export default function AiTemplate() {
               seed: createPollinationsSeed(),
               apiKey: pollinationsApiKey || null,
             });
+            await acceptGeneratedImage(res.imageUrl, "Pollinations");
             imageUrl = res.imageUrl;
           } catch (pollErr: any) {
             if (imageProvider === "auto") {
               console.warn("Pollinations failed in auto mode, falling back to NVIDIA/AI Engine:", pollErr);
               toast.info("Pollinations unavailable, falling back to alternative image engine...");
               try {
-                const res = await generateNvidiaImage({
-                  prompt: generatedContent.imagePrompt || `${formData.businessType} ${formData.occasion} commercial promo background`,
-                  model: "flux-3-image-klein",
-                  width: reqW,
-                  height: reqH,
-                });
-                imageUrl = res.imageUrl;
+                imageUrl = await generateImageWithProvider("nvidia");
               } catch (nvErr) {
-                const res = await supabase.functions.invoke("generate-template", {
-                  body: {
-                    type: "generate_image",
-                    imagePrompt: generatedContent.imagePrompt,
-                    imageProvider: "lovable_ai",
-                  },
-                });
-                imageUrl = res.data?.imageUrl;
+                console.warn("NVIDIA fallback failed, trying Shree AI Engine:", nvErr);
+                imageUrl = await generateImageWithProvider("lovable_ai");
               }
             } else {
               throw pollErr;
             }
           }
         } else if (imageProvider === "nvidia" || imageProvider === "cosmos") {
-          const res = await generateNvidiaImage({
-            prompt: generatedContent.imagePrompt || `${formData.businessType} ${formData.occasion} commercial promo background`,
-            model: "flux-3-image-klein",
-            width: reqW,
-            height: reqH,
-          });
-          imageUrl = res.imageUrl;
-        } else if (imageProvider !== "runway" && imageProvider !== "pexels" && imageProvider !== "veo") {
-          const res = await supabase.functions.invoke("generate-template", {
-            body: {
-              type: "generate_image",
-              imagePrompt: generatedContent.imagePrompt,
-              imageProvider,
-            },
-          });
-          imageUrl = res.data?.imageUrl;
+          imageUrl = await generateImageWithProvider(imageProvider);
+        } else if (imageProvider === "pexels" || imageProvider === "runway" || imageProvider === "veo") {
+          throw new Error(`${imageProvider} cannot guarantee an image in ${videoAspectRatio}. Choose Pollinations, NVIDIA, Stability, or Leonardo for ratio-aware image generation.`);
+        } else {
+          imageUrl = await generateImageWithProvider(imageProvider);
         }
-        if (imageUrl) {
-          setGeneratedContent((prev) => ({ ...prev, generatedImage: imageUrl }));
+        if (!imageUrl) {
+          throw new Error(`Could not generate an image in ${videoAspectRatio}. Choose a supported image provider.`);
         }
       }
 
@@ -2286,6 +2293,7 @@ Get started with ${brandName} today!`;
         imagePrompt: generatedImagePrompt,
         generatedImage: "",
       });
+      setGeneratedImageDimensions(null);
       if (isVideo) {
         setVideoVoiceoverText(generatedTemplate);
         setVideoVoiceoverAudio(null);
@@ -2323,7 +2331,7 @@ Get started with ${brandName} today!`;
       return;
     }
 
-    const { width, height } = getPollinationsDimensions(undefined, contentType === "video" ? videoAspectRatio : undefined);
+    const { width, height } = getPollinationsDimensions(undefined, videoAspectRatio);
     const seed = createPollinationsSeed(); // same seed for both models -> fair comparison
     setIsComparingModels(true);
     setAbResults([]);
@@ -2381,6 +2389,26 @@ Get started with ${brandName} today!`;
     toast.success("Prompt optimized for clean commercial image generation!");
   };
 
+  const acceptGeneratedImage = async (imageUrl: string, providerName: string) => {
+    const image = new window.Image();
+    const dimensions = await new Promise<{ width: number; height: number }>((resolve, reject) => {
+      image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+      image.onerror = () => reject(new Error(`${providerName} returned an image that could not be decoded.`));
+      image.src = imageUrl;
+    });
+
+    if (!hasExactImageAspectRatio(dimensions.width, dimensions.height, videoAspectRatio)) {
+      const actualRatio = (dimensions.width / dimensions.height).toFixed(3);
+      throw new Error(
+        `${providerName} returned ${dimensions.width} × ${dimensions.height} (${actualRatio}:1), not ${videoAspectRatio}. Switch to Pollinations or another provider that supports this ratio; the image was not resized or cropped.`,
+      );
+    }
+
+    setGeneratedImageDimensions(dimensions);
+    setGeneratedContent((prev) => ({ ...prev, generatedImage: imageUrl }));
+    return dimensions;
+  };
+
   const handleGenerateImage = async () => {
     const rawPrompt = generatedContent.imagePrompt.trim();
     if (!rawPrompt) {
@@ -2406,12 +2434,24 @@ Get started with ${brandName} today!`;
     const providerInfo = imageProviders.find(p => p.id === imageProvider);
     const providerName = providerInfo?.label || imageProvider;
 
+    if (imageProvider === "runway" || imageProvider === "veo") {
+      toast.error(`${providerName} generates video, not still images. Choose an image provider for this frame.`);
+      setIsGeneratingImage(false);
+      return;
+    }
+
+    if (imageProvider === "pexels") {
+      toast.error("Pexels stock photos cannot guarantee an exact aspect ratio. Choose an image-generation provider instead.");
+      setIsGeneratingImage(false);
+      return;
+    }
+
     // Pollinations.ai: send the EXACT current prompt to Pollinations with an
     // explicit model and controlled dimensions. No prompt rewriting/truncation,
     // no enhance=true, no stale React state, and no fallback to other providers.
     if (imageProvider === "pollinations") {
       const promptToGenerate = currentPrompt;
-      const { width, height } = getPollinationsDimensions(undefined, contentType === "video" ? videoAspectRatio : undefined);
+      const { width, height } = getPollinationsDimensions(undefined, videoAspectRatio);
 
       setImageDebug(null);
       try {
@@ -2427,12 +2467,9 @@ Get started with ${brandName} today!`;
 
         // The displayed image is the exact bytes returned by Pollinations.
         setImageDebug(result.debug);
-        setGeneratedContent(prev => ({
-          ...prev,
-          generatedImage: result.imageUrl,
-        }));
+        const dimensions = await acceptGeneratedImage(result.imageUrl, "Pollinations");
         toast.success(
-          `Image generated with ${result.debug.model} (${result.debug.width}x${result.debug.height})`
+          `Image generated with ${result.debug.model} (${dimensions.width} × ${dimensions.height})`
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : "Unknown error";
@@ -2467,86 +2504,13 @@ Get started with ${brandName} today!`;
       return;
     }
 
-    if (imageProvider === "nvidia") {
-      try {
-        toast.info("Generating image with NVIDIA FLUX...");
-        const result = await generateNvidiaImage({
-          prompt: currentPrompt,
-          model: "flux-3-image-klein",
-          width: contentType === "video" ? VIDEO_ASPECT_RATIOS[videoAspectRatio].width : 1024,
-          height: contentType === "video" ? VIDEO_ASPECT_RATIOS[videoAspectRatio].height : 1024,
-          steps: 25,
-        });
-
-        if (result.imageUrl) {
-          setGeneratedContent((prev) => ({
-            ...prev,
-            generatedImage: result.imageUrl,
-          }));
-          toast.success("Image generated successfully with NVIDIA FLUX!");
-          setIsGeneratingImage(false);
-          return;
-        }
-      } catch (nvidiaErr: any) {
-        console.warn("NVIDIA FLUX direct generation encountered issue, attempting high-speed FLUX fallback:", nvidiaErr);
-        toast.info("NVIDIA NIM server busy. Falling back to high-speed FLUX generation...");
-        try {
-          const { width, height } = getPollinationsDimensions(undefined, contentType === "video" ? videoAspectRatio : undefined);
-          const fallbackRes = await generatePollinationsImage({
-            prompt: currentPrompt,
-            model: "flux",
-            width,
-            height,
-            endpoint: pollinationsEndpoint,
-            seed: createPollinationsSeed(),
-            apiKey: pollinationsApiKey || null,
-          });
-          if (fallbackRes.imageUrl) {
-            setGeneratedContent((prev) => ({
-              ...prev,
-              generatedImage: fallbackRes.imageUrl,
-            }));
-            toast.success("Image generated successfully via FLUX!");
-            setIsGeneratingImage(false);
-            return;
-          }
-        } catch {
-          toast.error(`NVIDIA FLUX generation error: ${nvidiaErr?.message || "Unknown error"}`);
-          setIsGeneratingImage(false);
-          return;
-        }
-      }
-    }
-
-    if (imageProvider === "pexels") {
-      try {
-        toast.info("Finding high-resolution commercial stock photo on Pexels...");
-        const pexelsRes = await supabase.functions.invoke("pexels-search", {
-          body: { query: currentPrompt.trim(), kind: "photo" },
-        });
-        if (pexelsRes.error) throw pexelsRes.error;
-        if (pexelsRes.data?.imageUrl) {
-          setGeneratedContent(prev => ({
-            ...prev,
-            generatedImage: pexelsRes.data.imageUrl,
-          }));
-          toast.success("Stock photo found on Pexels!");
-          setIsGeneratingImage(false);
-          return;
-        }
-      } catch (err: any) {
-        toast.error(`Pexels photo search failed: ${err.message || "Unknown error"}`);
-        setIsGeneratingImage(false);
-        return;
-      }
-    }
-
     try {
       const response = await supabase.functions.invoke("generate-template", {
         body: {
           type: "generate_image",
           imagePrompt: currentPrompt,
           imageProvider,
+          aspectRatio: videoAspectRatio,
         },
       });
 
@@ -2557,18 +2521,15 @@ Get started with ${brandName} today!`;
 
       if (response.error) throw response.error;
 
-      if (response.data.imageUrl) {
-        setGeneratedContent(prev => ({
-          ...prev,
-          generatedImage: response.data.imageUrl,
-        }));
-        if (response.data.warning) toast.warning(response.data.warning);
-        toast.success("Image generated successfully!");
-      }
+      if (!response.data?.imageUrl) throw new Error(`${providerName} did not return an image.`);
+      const dimensions = await acceptGeneratedImage(response.data.imageUrl, response.data.provider || providerName);
+      if (response.data.warning) toast.warning(response.data.warning);
+      toast.success(`Image generated successfully (${dimensions.width} × ${dimensions.height})!`);
 
     } catch (error) {
       console.error("Image generation error:", error);
-      toast.error(`${providerName}: Failed to generate image. Please check your API key in API Setup.`);
+      const message = error instanceof Error ? error.message : "Unknown image generation error.";
+      toast.error(`${providerName}: ${message}`);
     } finally {
       setIsGeneratingImage(false);
     }
@@ -2729,6 +2690,8 @@ Get started with ${brandName} today!`;
               </Select>
             </div>
 
+            <AspectRatioSelector value={videoAspectRatio} onChange={handleAspectRatioChange} />
+
             <div className="space-y-2">
               <Label>Text AI Provider</Label>
               <Select value={textProvider} onValueChange={(v) => setTextProvider(v as "lovable_ai" | "gemini" | "nvidia")}>
@@ -2799,35 +2762,6 @@ Get started with ${brandName} today!`;
                         {dur.duration}s
                       </button>
                     ))}
-                  </div>
-                </div>
-
-                {/* 2. Video Aspect Ratio - Strictly 16:9, 9:16, 1:1 */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-xs font-medium">Aspect Ratio</Label>
-                    <span className="text-[10px] text-muted-foreground">
-                      {VIDEO_ASPECT_RATIOS[videoAspectRatio].name}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(Object.keys(VIDEO_ASPECT_RATIOS) as VideoAspectRatio[]).map((ratioKey) => {
-                      const cfg = VIDEO_ASPECT_RATIOS[ratioKey];
-                      return (
-                        <button
-                          key={ratioKey}
-                          type="button"
-                          onClick={() => handleAspectRatioChange(ratioKey)}
-                          className={`flex flex-col items-center gap-0.5 rounded-md border p-2 text-xs transition-colors ${videoAspectRatio === ratioKey
-                              ? "border-primary bg-primary/10 text-primary font-semibold"
-                              : "border-border bg-card text-muted-foreground hover:border-primary/50"
-                            }`}
-                        >
-                          <span className="font-mono text-xs">{cfg.id}</span>
-                          <span className="text-[10px] opacity-75">{cfg.width}×{cfg.height}</span>
-                        </button>
-                      );
-                    })}
                   </div>
                 </div>
 
@@ -3479,19 +3413,26 @@ Get started with ${brandName} today!`;
                     <p className="text-sm font-medium">
                       {contentType === "video"
                         ? `Video Background Frame (${VIDEO_ASPECT_RATIOS[videoAspectRatio].id})`
-                        : "Generated Poster"}
+                        : `Generated Poster (${IMAGE_ASPECT_RATIOS[videoAspectRatio].label})`}
                     </p>
-                    {contentType === "video" && (
-                      <Badge variant="outline" className="text-xs">
-                        {VIDEO_ASPECT_RATIOS[videoAspectRatio].width} × {VIDEO_ASPECT_RATIOS[videoAspectRatio].height}
-                      </Badge>
-                    )}
+                    <Badge variant="outline" className="text-xs">
+                      {generatedImageDimensions
+                        ? `${generatedImageDimensions.width} × ${generatedImageDimensions.height}`
+                        : `${IMAGE_ASPECT_RATIOS[videoAspectRatio].width} × ${IMAGE_ASPECT_RATIOS[videoAspectRatio].height}`}
+                    </Badge>
                   </div>
-                  <div className="relative rounded-lg overflow-hidden border bg-black/5 max-h-[360px] flex items-center justify-center">
+                  <div
+                    className="relative mx-auto flex max-h-[360px] items-center justify-center overflow-hidden rounded-lg border bg-black/5"
+                    style={{
+                      aspectRatio: videoAspectRatio.replace(":", " / "),
+                      width: videoAspectRatio === "9:16" ? "202.5px" : "360px",
+                      maxWidth: "100%",
+                    }}
+                  >
                     <img
                       src={generatedContent.generatedImage}
                       alt={contentType === "video" ? "Video background frame" : "Generated promotional poster"}
-                      className="max-h-[360px] w-auto object-contain mx-auto"
+                      className="h-full w-full object-contain"
                     />
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2">
@@ -3502,12 +3443,14 @@ Get started with ${brandName} today!`;
                       onClick={() => {
                         const link = document.createElement('a');
                         link.href = generatedContent.generatedImage;
-                        link.download = `${contentType === "video" ? "video-frame" : "poster"}-${formData.occasion || 'promo'}.png`;
+                        const mimeType = generatedContent.generatedImage.match(/^data:image\/([^;,]+)/)?.[1];
+                        const extension = mimeType === "jpeg" ? "jpg" : mimeType || "png";
+                        link.download = `${contentType === "video" ? "video-frame" : "poster"}-${formData.occasion || 'promo'}.${extension}`;
                         link.click();
                       }}
                     >
                       <Download className="mr-1.5 h-3.5 w-3.5" />
-                      Download Frame
+                      {contentType === "video" ? "Download Frame" : "Download Image"}
                     </Button>
                     {contentType === "poster" && (
                       <>

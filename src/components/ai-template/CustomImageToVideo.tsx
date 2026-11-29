@@ -1,4 +1,6 @@
 import { useState, useRef, useEffect } from "react";
+import AspectRatioSelector from "@/components/ai-template/AspectRatioSelector";
+import type { ImageAspectRatio } from "@/lib/imageAspectRatio";
 import {
   UploadCloud,
   Image as ImageIcon,
@@ -93,7 +95,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     "Cinematic commercial product showcase with dynamic lighting and camera motion"
   );
   const [duration, setDuration] = useState<number>(5);
-  const [aspectRatio, setAspectRatio] = useState<"9:16" | "16:9" | "1:1">("9:16");
+  const [aspectRatio, setAspectRatio] = useState<ImageAspectRatio>("1:1");
   const [resolution, setResolution] = useState<"720p" | "1080p">("720p");
   const [motionStyle, setMotionStyle] = useState<MotionStyle>("Cinematic");
   const [cameraMovement, setCameraMovement] = useState<CameraMovement>("Zoom In");
@@ -470,7 +472,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                 <div className="space-y-3">
                   <div className="flex items-center gap-3 p-3 rounded-lg border bg-muted/30">
                     <div className="relative h-16 w-16 rounded-md overflow-hidden border bg-background shrink-0">
-                      <img src={imagePreviewUrl} alt="Uploaded preview" className="h-full w-full object-cover" />
+                      <img src={imagePreviewUrl} alt="Uploaded preview" className="h-full w-full object-contain" />
                     </div>
                     <div className="flex-1 min-w-0 text-xs space-y-0.5">
                       <p className="font-semibold text-foreground truncate">{imageMetadata?.name || "Uploaded Image"}</p>
@@ -619,8 +621,8 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                 </div>
               </div>
 
-              {/* Duration, Aspect Ratio, Resolution */}
-              <div className="grid grid-cols-3 gap-3 pt-2 border-t">
+              {/* Duration and resolution controls */}
+              <div className="grid grid-cols-2 gap-3 pt-2 border-t">
                 <div className="space-y-1">
                   <Label className="text-[11px] text-muted-foreground">Duration</Label>
                   <div className="grid grid-cols-3 gap-1">
@@ -642,20 +644,6 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                 </div>
 
                 <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Aspect Ratio</Label>
-                  <Select value={aspectRatio} onValueChange={(v: "9:16" | "16:9" | "1:1") => setAspectRatio(v)}>
-                    <SelectTrigger className="h-7 text-xs bg-background">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="9:16">9:16 (Reels/Shorts)</SelectItem>
-                      <SelectItem value="16:9">16:9 (Landscape)</SelectItem>
-                      <SelectItem value="1:1">1:1 (Square Feed)</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1">
                   <Label className="text-[11px] text-muted-foreground">Resolution</Label>
                   <Select value={resolution} onValueChange={(v: "720p" | "1080p") => setResolution(v)}>
                     <SelectTrigger className="h-7 text-xs bg-background">
@@ -668,6 +656,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                   </Select>
                 </div>
               </div>
+              <AspectRatioSelector value={aspectRatio} onChange={setAspectRatio} />
 
               {/* Provider Selection */}
               <div className="space-y-1 pt-2 border-t">
