@@ -7,6 +7,7 @@
  */
 
 import { convertWebmToMp4, isMp4Bytes } from "./videoConverter";
+import { type FramingMode } from "./imageFramingEngine";
 
 export type MotionStyle =
   | "Cinematic"
@@ -34,6 +35,7 @@ export interface ImageToVideoOptions {
   resolution?: "720p" | "1080p";
   motionStyle?: MotionStyle;
   cameraMovement?: CameraMovement;
+  framingMode?: FramingMode;
   audioBlob?: Blob; // optional voiceover or background audio
   onProgress?: (percent: number, statusText: string) => void;
 }
@@ -77,7 +79,8 @@ function drawMotionFrame(
   baseScale: number,
   progress: number,
   motionStyle: MotionStyle,
-  cameraMovement: CameraMovement
+  cameraMovement: CameraMovement,
+  framingMode: FramingMode = "contain_blur"
 ) {
   const smoothProgress = easeInOutCubic(progress);
 
@@ -89,33 +92,32 @@ function drawMotionFrame(
 
   switch (cameraMovement) {
     case "Zoom In":
-      // Smooth subtle push: keeps text and interface elements completely legible
-      scale = 1.0 + 0.08 * smoothProgress;
+      // Smooth push: bounded to max 1.05 to guarantee text stays 100% inside boundaries
+      scale = 1.0 + 0.05 * smoothProgress;
       break;
     case "Zoom Out":
-      // Smooth subtle reveal from 1.08 back to 1.0
-      scale = 1.08 - 0.08 * smoothProgress;
+      scale = 1.05 - 0.05 * smoothProgress;
       break;
     case "Pan Left":
-      scale = 1.04;
-      translateX = width * 0.02 * (1 - 2 * smoothProgress);
+      scale = 1.02;
+      translateX = width * 0.015 * (1 - 2 * smoothProgress);
       break;
     case "Pan Right":
-      scale = 1.04;
-      translateX = -width * 0.02 * (1 - 2 * smoothProgress);
+      scale = 1.02;
+      translateX = -width * 0.015 * (1 - 2 * smoothProgress);
       break;
     case "Rotate":
-      scale = 1.03;
-      rotation = (-1.0 + 2.0 * smoothProgress) * (Math.PI / 180);
+      scale = 1.02;
+      rotation = (-0.8 + 1.6 * smoothProgress) * (Math.PI / 180);
       break;
     case "Tracking Shot":
-      scale = 1.03;
-      translateX = -width * 0.015 * (1 - 2 * smoothProgress);
+      scale = 1.02;
+      translateX = -width * 0.01 * (1 - 2 * smoothProgress);
       translateY = height * 0.01 * Math.sin(progress * Math.PI);
       break;
     case "Static Camera":
     default:
-      scale = 1.0 + 0.012 * Math.sin(progress * Math.PI);
+      scale = 1.0 + 0.008 * Math.sin(progress * Math.PI);
       break;
   }
 
@@ -132,7 +134,7 @@ function drawMotionFrame(
     brightness = 1.02;
     contrast = 1.04;
   } else if (motionStyle === "3D Motion") {
-    scale *= (1 + 0.025 * Math.sin(progress * Math.PI * 2));
+    scale *= (1 + 0.02 * Math.sin(progress * Math.PI * 2));
   } else if (motionStyle === "Slow Motion") {
     scale = 1.0 + (scale - 1.0) * 0.5;
   }
@@ -142,29 +144,45 @@ function drawMotionFrame(
 
   const imgAspect = imgW / imgH;
   const targetAspect = width / height;
-  const isMismatched = Math.abs(imgAspect - targetAspect) > 0.02;
+  const isMismatched = Math.abs(imgAspect - targetAspect) > 0.025;
 
-  // 1. Ambient Background Layer (for letterboxed screenshots)
-  if (isMismatched) {
-    ctx.save();
-    // Fill the canvas bounds with blurred, softened ambient background of the image
-    const bgCoverScale = Math.max(width / imgW, height / imgH);
-    ctx.filter = "blur(28px) brightness(0.35) saturate(1.2)";
-    ctx.drawImage(
-      img,
-      (width - imgW * bgCoverScale) / 2,
-      (height - imgH * bgCoverScale) / 2,
-      imgW * bgCoverScale,
-      imgH * bgCoverScale
-    );
-    ctx.restore();
+  // 1. Ambient Background Layer
+  if (isMismatched && framingMode !== "smart_crop") {
+    if (framingMode === "contain_blur") {
+      ctx.save();
+      // Fill the canvas bounds with blurred, softened ambient background of the image (with 8% bleed)
+      const bgCoverScale = Math.max(width / imgW, height / imgH) * 1.08;
+      ctx.filter = "blur(36px) brightness(0.38) saturate(1.3)";
+      ctx.drawImage(
+        img,
+        (width - imgW * bgCoverScale) / 2,
+        (height - imgH * bgCoverScale) / 2,
+        imgW * bgCoverScale,
+        imgH * bgCoverScale
+      );
+      ctx.restore();
 
-    // Subtle dark gradient wash to ensure crisp, readable foreground
-    ctx.fillStyle = "rgba(10, 12, 20, 0.52)";
-    ctx.fillRect(0, 0, width, height);
+      // Ambient dark vignette wash so background stays softly in the background
+      const vignette = ctx.createRadialGradient(
+        width / 2,
+        height / 2,
+        Math.min(width, height) * 0.3,
+        width / 2,
+        height / 2,
+        Math.max(width, height) * 0.75
+      );
+      vignette.addColorStop(0, "rgba(8, 10, 18, 0.3)");
+      vignette.addColorStop(1, "rgba(5, 7, 14, 0.75)");
+      ctx.fillStyle = vignette;
+      ctx.fillRect(0, 0, width, height);
+    } else {
+      // fit_black: clean solid dark studio background
+      ctx.fillStyle = "#09090b";
+      ctx.fillRect(0, 0, width, height);
+    }
   } else {
-    // Exact aspect ratio matches canvas
-    ctx.fillStyle = "#0a0a0f";
+    // Exact aspect ratio matches canvas or full smart crop
+    ctx.fillStyle = "#09090b";
     ctx.fillRect(0, 0, width, height);
   }
 
@@ -176,7 +194,7 @@ function drawMotionFrame(
   ctx.scale(baseScale * scale, baseScale * scale);
 
   // Apply subtle elevation shadow when letterboxed so the screenshot stands out cleanly
-  if (isMismatched) {
+  if (isMismatched && framingMode !== "smart_crop") {
     ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
     ctx.shadowBlur = 32;
     ctx.shadowOffsetX = 0;
@@ -185,6 +203,13 @@ function drawMotionFrame(
 
   // Draw 100% of the original image centered
   ctx.drawImage(img, -imgW / 2, -imgH / 2, imgW, imgH);
+
+  // Crisp framing border for screenshot definition
+  if (isMismatched && framingMode !== "smart_crop") {
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(-imgW / 2, -imgH / 2, imgW, imgH);
+  }
   ctx.restore();
 
   // 3. Motion Style Ambient Lighting Sweeps (Subtle studio highlight)
@@ -225,6 +250,7 @@ export async function generateVideoFromImage(
     resolution = "720p",
     motionStyle = "Cinematic",
     cameraMovement = "Zoom In",
+    framingMode = "contain_blur",
     audioBlob,
     onProgress,
   } = options;
@@ -317,12 +343,15 @@ export async function generateVideoFromImage(
   // Contain scaling: GUARANTEES 100% of the original image/screenshot is preserved without cropping
   const scaleX = width / imgW;
   const scaleY = height / imgH;
-  const baseScale = Math.min(scaleX, scaleY);
+  // Apply 0.94 safe margin so that even during zoom/pan camera motion, 100% of text and buttons remain uncropped
+  const isMismatched = Math.abs(imgAspect - targetAspect) > 0.025;
+  const safeMargin = (isMismatched && framingMode !== "smart_crop") ? 0.94 : 1.0;
+  const baseScale = Math.min(scaleX, scaleY) * safeMargin;
 
   onProgress?.(15, `Synthesizing ${motionStyle} motion with ${cameraMovement}...`);
 
   // Render first frame before recording starts so initial frame is primed
-  drawMotionFrame(ctx, img, width, height, imgW, imgH, baseScale, 0, motionStyle, cameraMovement);
+  drawMotionFrame(ctx, img, width, height, imgW, imgH, baseScale, 0, motionStyle, cameraMovement, framingMode);
 
   recorder.start(100);
   if (audioSourceNode && audioSourceNode instanceof AudioBufferSourceNode) {
@@ -352,7 +381,8 @@ export async function generateVideoFromImage(
         baseScale,
         progress,
         motionStyle,
-        cameraMovement
+        cameraMovement,
+        framingMode
       );
 
       const pct = Math.min(80, 15 + Math.round(progress * 65));

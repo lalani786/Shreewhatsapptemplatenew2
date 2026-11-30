@@ -43,6 +43,11 @@ import {
   type CameraMovement,
 } from "@/lib/imageToVideoEngine";
 import {
+  type FramingMode,
+  FRAMING_MODE_OPTIONS,
+  composeFramedImage,
+} from "@/lib/imageFramingEngine";
+import {
   saveVideoGeneration,
   uploadCustomImageToStorage,
   fetchVideoGenerationsHistory,
@@ -106,6 +111,10 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
   const [duration, setDuration] = useState<number>(5);
   const [aspectRatio, setAspectRatio] = useState<ImageAspectRatio>("1:1");
   const [resolution, setResolution] = useState<"720p" | "1080p">("720p");
+  const [framingMode, setFramingMode] = useState<FramingMode>("contain_blur");
+  const [compositionPreviewUrl, setCompositionPreviewUrl] = useState<string>("");
+  const [compositionFallbackNotice, setCompositionFallbackNotice] = useState<string>("");
+  const [isComposingPreview, setIsComposingPreview] = useState<boolean>(false);
   const [motionStyle, setMotionStyle] = useState<MotionStyle>("Cinematic");
   const [cameraMovement, setCameraMovement] = useState<CameraMovement>("Zoom In");
   const [selectedProvider, setSelectedProvider] = useState<string>("auto");
@@ -137,6 +146,46 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
   useEffect(() => {
     loadHistory();
   }, []);
+
+  // Generate live composition preview whenever image, aspect ratio, or framing mode changes
+  useEffect(() => {
+    let cancelled = false;
+    if (!imagePreviewUrl) {
+      setCompositionPreviewUrl("");
+      setCompositionFallbackNotice("");
+      return;
+    }
+
+    setIsComposingPreview(true);
+    composeFramedImage(imagePreviewUrl, {
+      aspectRatio,
+      framingMode,
+      resolution: "720p",
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setCompositionPreviewUrl(res.dataUrl);
+          if (res.isFallbackApplied) {
+            setCompositionFallbackNotice(
+              `Cropping would cut off ${res.cropLossPct}% of your image. Smart Contain automatically activated with ambient background blur to preserve 100% of text and elements.`
+            );
+          } else {
+            setCompositionFallbackNotice("");
+          }
+          setIsComposingPreview(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn("Composition preview generation notice:", err);
+          setIsComposingPreview(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [imagePreviewUrl, aspectRatio, framingMode]);
 
   // Clipboard paste listener to capture screenshots directly (e.g. Win+Shift+S / PrintScreen)
   useEffect(() => {
@@ -304,7 +353,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
 
     setIsGenerating(true);
     setGenerationProgress(5);
-    setGenerationStatusText("Preparing media and motion parameters...");
+    setGenerationStatusText("Composing full aspect-ratio frame...");
 
     try {
       let finalVideoUrl = "";
@@ -312,20 +361,32 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
       let usedProvider = selectedProvider;
       let usedModel = "Built-in High-Speed MP4";
 
-      // Upload image to permanent storage if not already done
-      let storedImageUrl = imagePreviewUrl;
-      if (selectedFile) {
-        try {
-          setGenerationStatusText("Storing original image...");
-          storedImageUrl = await uploadCustomImageToStorage(selectedFile, (p) => {
-            setGenerationProgress(Math.min(20, Math.round(p * 0.2)));
-          });
-        } catch (uploadErr) {
-          console.warn("Storage upload note (will continue with local preview):", uploadErr);
-        }
+      // 1. Compose the exact target framing in full quality (1080p / selected resolution)
+      setGenerationStatusText("Pre-rendering full aspect-ratio frame...");
+      const framedComp = await composeFramedImage(imagePreviewUrl, {
+        aspectRatio,
+        framingMode,
+        resolution,
+      });
+
+      // Upload preprocessed composition to storage so cloud AI models (Runway, Veo, etc.)
+      // receive the exact target aspect-ratio frame and NEVER crop left/right content!
+      let storedImageUrl = framedComp.dataUrl;
+      try {
+        setGenerationStatusText("Uploading composition to cloud storage...");
+        const compFile = new File(
+          [framedComp.blob],
+          `framed_${aspectRatio.replace(":", "x")}_${Date.now()}.png`,
+          { type: "image/png" }
+        );
+        storedImageUrl = await uploadCustomImageToStorage(compFile, (p) => {
+          setGenerationProgress(Math.min(20, Math.round(p * 0.2)));
+        });
+      } catch (uploadErr) {
+        console.warn("Storage upload note (will continue with composition URL):", uploadErr);
       }
 
-      // 1. If a cloud provider is selected or auto mode with cloud keys
+      // 2. If a cloud provider is selected or auto mode with cloud keys
       const hasCloudProvider =
         selectedProvider === "runway" ||
         selectedProvider === "veo" ||
@@ -395,7 +456,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
         }
       }
 
-      // 2. Client-side Motion & Camera Engine (high reliability fallback or when selected)
+      // 3. Client-side Motion & Camera Engine (high reliability fallback or when selected)
       if (!finalVideoUrl) {
         setGenerationStatusText("Generating motion frames with high-speed engine...");
         const result = await generateVideoFromImage({
@@ -406,6 +467,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
           resolution,
           motionStyle,
           cameraMovement,
+          framingMode,
           onProgress: (pct, text) => {
             setGenerationProgress(pct);
             setGenerationStatusText(text);
@@ -415,13 +477,13 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
         finalBlob = result.videoBlob;
         finalVideoUrl = result.videoUrl;
         usedProvider = "high_speed_mp4";
-        usedModel = `${motionStyle} (${cameraMovement})`;
+        usedModel = `${motionStyle} (${cameraMovement}) • ${framingMode === "contain_blur" ? "Smart Contain" : framingMode === "smart_crop" ? "Smart Crop" : "Letterbox"}`;
       }
 
       setGeneratedVideoBlob(finalBlob);
       setGeneratedVideoUrl(finalVideoUrl);
 
-      // 3. Persist record to database
+      // 4. Persist record to database
       await saveVideoGeneration({
         original_image_url: storedImageUrl,
         generated_video_url: finalVideoUrl,
@@ -451,7 +513,9 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     if (!generatedVideoUrl) return;
     const a = document.createElement("a");
     a.href = generatedVideoUrl;
-    a.download = `video_${motionStyle.toLowerCase().replace(/\s+/g, "_")}_${cameraMovement.toLowerCase().replace(/\s+/g, "_")}_${duration}s_${Date.now()}.mp4`;
+    const ratioSlug = aspectRatio.replace(":", "x");
+    const modeSlug = framingMode.replace("_", "-");
+    a.download = `video_${ratioSlug}_${modeSlug}_${motionStyle.toLowerCase().replace(/\s+/g, "_")}_${cameraMovement.toLowerCase().replace(/\s+/g, "_")}_${duration}s_${Date.now()}.mp4`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -879,6 +943,59 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
               </div>
               <AspectRatioSelector value={aspectRatio} onChange={setAspectRatio} />
 
+              {/* Framing & Composition Mode */}
+              <div className="space-y-1.5 pt-2 border-t">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-medium flex items-center gap-1">
+                    <Crop className="h-3.5 w-3.5 text-primary" />
+                    Framing & Fitting Mode
+                  </Label>
+                  <span className="text-[10px] text-muted-foreground font-mono">
+                    {framingMode === "contain_blur"
+                      ? "Smart Contain"
+                      : framingMode === "smart_crop"
+                      ? "Smart Auto Crop"
+                      : "Clean Letterbox"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  {FRAMING_MODE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setFramingMode(opt.id)}
+                      className={`text-left p-2 rounded-md border text-xs transition-colors flex flex-col justify-between min-h-[74px] ${
+                        framingMode === opt.id
+                          ? "border-primary bg-primary/10 text-primary font-semibold shadow-xs"
+                          : "border-border hover:border-primary/40 text-muted-foreground bg-card"
+                      }`}
+                    >
+                      <div>
+                        <div className="font-medium text-[11px] flex items-center justify-between">
+                          <span>{opt.label}</span>
+                          {opt.id === "contain_blur" && (
+                            <span className="text-[9px] text-emerald-500 font-semibold">Default</span>
+                          )}
+                        </div>
+                        <div className="text-[9px] opacity-75 line-clamp-2 mt-0.5">
+                          {opt.description}
+                        </div>
+                      </div>
+                      <Badge
+                        variant="outline"
+                        className={`text-[9px] w-fit mt-1 px-1 py-0 ${
+                          framingMode === opt.id
+                            ? "border-primary/50 text-primary bg-primary/10"
+                            : "border-muted text-muted-foreground"
+                        }`}
+                      >
+                        {opt.badge}
+                      </Badge>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Provider Selection */}
               <div className="space-y-1 pt-2 border-t">
                 <Label className="text-[11px] text-muted-foreground">AI Video Provider</Label>
@@ -973,19 +1090,41 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                     playsInline
                     className="h-full w-full object-contain"
                   />
-                ) : imagePreviewUrl ? (
-                  <div className="relative h-full w-full flex items-center justify-center p-2 group">
+                ) : compositionPreviewUrl || imagePreviewUrl ? (
+                  <div className="relative h-full w-full flex items-center justify-center group overflow-hidden bg-slate-950">
                     <img
-                      src={imagePreviewUrl}
-                      alt="Source input"
-                      className="max-h-full max-w-full object-contain shadow-md rounded"
+                      src={compositionPreviewUrl || imagePreviewUrl}
+                      alt="Composition Preview"
+                      className="h-full w-full object-contain select-none transition-all duration-200"
                     />
-                    <div className="absolute top-2.5 left-2.5 pointer-events-none">
-                      <Badge variant="secondary" className="bg-black/80 text-white backdrop-blur text-[10px] font-mono border-white/10">
-                        {IMAGE_ASPECT_RATIOS[aspectRatio].label} Canvas (Letterboxed)
+                    <div className="absolute top-2.5 left-2.5 pointer-events-none flex flex-col gap-1 z-10">
+                      <Badge variant="secondary" className="bg-black/85 text-white backdrop-blur text-[10px] font-mono border-white/10 w-fit">
+                        {IMAGE_ASPECT_RATIOS[aspectRatio].label} Canvas
                       </Badge>
+                      <Badge variant="outline" className={`text-[9px] w-fit ${
+                        framingMode === "contain_blur"
+                          ? "bg-emerald-950/80 text-emerald-300 border-emerald-500/40"
+                          : framingMode === "smart_crop"
+                          ? "bg-purple-950/80 text-purple-300 border-purple-500/40"
+                          : "bg-slate-900/80 text-slate-300 border-slate-500/40"
+                      }`}>
+                        {framingMode === "contain_blur" ? "Smart Contain (Zero Crop)" : framingMode === "smart_crop" ? "Smart Auto Crop" : "Clean Letterbox"}
+                      </Badge>
+                      {compositionFallbackNotice && (
+                        <Badge variant="outline" className="bg-amber-950/90 text-amber-300 border-amber-500/50 text-[9px] w-fit">
+                          Auto-Fallback Applied
+                        </Badge>
+                      )}
                     </div>
-                    <div className="absolute inset-0 bg-black/30 hover:bg-black/40 transition-colors flex flex-col items-center justify-center text-center p-4">
+                    {isComposingPreview && (
+                      <div className="absolute top-2.5 right-2.5 z-10">
+                        <Badge variant="secondary" className="bg-black/80 text-white text-[9px] flex items-center gap-1 font-mono">
+                          <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                          Rendering Frame...
+                        </Badge>
+                      </div>
+                    )}
+                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center text-center p-4 z-20">
                       <Button
                         type="button"
                         size="sm"
@@ -994,10 +1133,10 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                         className="bg-primary hover:bg-primary/90 text-primary-foreground shadow-lg gap-1.5 text-xs font-semibold"
                       >
                         <Play className="h-4 w-4 fill-current" />
-                        Generate Video from Screenshot
+                        Generate Video from Frame
                       </Button>
-                      <p className="text-[11px] text-white/80 mt-1.5 font-medium drop-shadow">
-                        100% full original image preserved without cropping
+                      <p className="text-[11px] text-white font-medium drop-shadow mt-1.5">
+                        Preview framing exactly matches final exported MP4
                       </p>
                     </div>
                   </div>
@@ -1009,6 +1148,16 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                   </div>
                 )}
               </div>
+
+              {/* Smart Auto Crop Fallback Notice */}
+              {compositionFallbackNotice && !generatedVideoUrl && (
+                <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                  <p className="text-[11px] leading-relaxed">
+                    {compositionFallbackNotice}
+                  </p>
+                </div>
+              )}
 
               {/* Actions Toolbar */}
               {generatedVideoUrl && (
