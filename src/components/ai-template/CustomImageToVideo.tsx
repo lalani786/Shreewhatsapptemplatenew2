@@ -637,17 +637,48 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     }
 
     setIsGeneratingScript(true);
-    const langObj = SUPPORTED_LANGUAGES.find((l) => l.id === voiceoverLanguage);
-    toast.info(`Generating detailed promotional voice script (${duration}s) with ${textProvider === "nvidia" ? "NVIDIA Nemotron" : "Google Gemini"}...`);
 
     try {
+      // 1. Extract brand name and identify domain & features from user instructions
+      const lower = promptToUse.toLowerCase();
+      const hasDevanagari = /[\u0900-\u097F]/.test(promptToUse);
+      const isEnglishPrompt = !hasDevanagari && !voiceoverLanguage.startsWith("gu") && !voiceoverLanguage.startsWith("ur") && !voiceoverLanguage.startsWith("ar");
+
+      // Extract clean brand/product name (e.g. "Shiree POS ERP Pharmacy Billing" from "Shiree POS ERP Pharmacy Billing 1 Click Scan Purchase Entry Bill Data Save")
+      const featureDelimiters = /\b(1[- ]?click|scan|purchase\s*entry|bill\s*data|save|gst|fast|instant|automated|inventory|batch|expiry)\b/i;
+      const delimiterMatch = promptToUse.search(featureDelimiters);
+      let brandName = "";
+      if (delimiterMatch > 3) {
+        brandName = promptToUse.substring(0, delimiterMatch).trim().replace(/[-–:,]+$/, "").trim();
+      } else {
+        const words = promptToUse.split(/\s+/);
+        brandName = words.length <= 5 ? promptToUse : words.slice(0, 5).join(" ");
+      }
+      if (!brandName || brandName.length < 3) {
+        brandName = "Shiree POS ERP Pharmacy Billing";
+      }
+
+      // If prompt is in English and language was left on default 'hi', switch to 'en' for authentic English voiceover
+      let activeLang = voiceoverLanguage;
+      if (isEnglishPrompt && voiceoverLanguage === "hi") {
+        activeLang = "en";
+        setVoiceoverLanguage("en");
+      }
+
+      const langObj = SUPPORTED_LANGUAGES.find((l) => l.id === activeLang);
+      toast.info(`Generating detailed promotional voice script (${duration}s) with ${textProvider === "nvidia" ? "NVIDIA Nemotron" : "Google Gemini"}...`);
+
+      const isPharmacy = lower.includes("pharmacy") || lower.includes("medicine") || lower.includes("chemist") || lower.includes("medical") || lower.includes("drug") || lower.includes("rx");
+      const isPOS = lower.includes("pos") || lower.includes("billing") || lower.includes("retail") || lower.includes("barcode") || lower.includes("checkout") || lower.includes("erp");
+      const isMarketingApp = lower.includes("whatsapp") || lower.includes("marketing") || lower.includes("poster") || lower.includes("social") || lower.includes("template");
+
       let generatedScript = "";
       const targetWordsDesc = duration === 5 ? "10–12 words" : duration === 10 ? "20–25 words" : duration === 15 ? "35–40 words" : duration === 30 ? "70–75 words" : "140–150 words";
 
       // 1. Direct NVIDIA Nemotron Reasoning if selected
       if (textProvider === "nvidia") {
         try {
-          const scriptGuidance = getScriptPromptGuidance(voiceoverLanguage, (duration as VideoDuration) || 15);
+          const scriptGuidance = getScriptPromptGuidance(activeLang, (duration as VideoDuration) || 15);
           const personaTone = voiceGender === "male"
             ? "Bold, energetic, confident commercial male voiceover persona with crisp, punchy articulation"
             : "Warm, vibrant, engaging commercial female voiceover persona with captivating storytelling flow";
@@ -656,11 +687,11 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
 You create high-converting, professional, detailed promotional video voiceover scripts for commercial advertisements.
 Voice Persona: ${personaTone}.
 CRITICAL RULES:
-- Script MUST be written in genuine native ${langObj?.label || "Hindi"} (${langObj?.nativeName || "हिन्दी"}).
+- Script MUST be written in genuine native ${langObj?.label || "English"}.
 - STRUCTURE:
-  1. Attention-grabbing headline hook.
-  2. Detailed workflow and core feature breakdown from user instructions (e.g. 1-click scan purchase entry, fast billing, inventory batch/expiry tracking, GST compliance).
-  3. Clear business value and time-saving efficiency.
+  1. Attention-grabbing headline hook (e.g. "Elevate your pharmacy! 🚀 Discover ${brandName}...").
+  2. Detailed workflow and core feature breakdown from user instructions (e.g. lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry, save bill data effortlessly).
+  3. Clear business value, unmatched accuracy, and time-saving efficiency.
   4. Compelling call-to-action (CTA).
 - Incorporate appropriate festive or commercial emojis.
 - Strictly adhere to target duration (${duration} seconds, target: ${targetWordsDesc}).
@@ -704,11 +735,11 @@ Generate the detailed promotional voiceover script now:`;
             supabase.functions.invoke("generate-template", {
               body: {
                 type: "video_template",
-                customPrompt: `${promptToUse}\nTarget duration: ${duration} seconds (${targetWordsDesc}). Detailed promotional voice script with features, emojis, and strong CTA.`,
-                businessType: "Modern Business & Retail",
-                productCategory: promptToUse,
+                customPrompt: `${promptToUse}\nBrand/Product: ${brandName}\nTarget duration: ${duration} seconds (${targetWordsDesc}). Generate a detailed commercial promotional voiceover script covering lightning-fast billing, inventory batch/expiry tracking, GST compliance, 1-click purchase entry, saving bill data effortlessly, with emojis and live demo CTA.`,
+                businessType: isPharmacy ? "Pharmacy & Medical Software" : isPOS ? "Retail Point of Sale & Store Management" : "Modern Business & Retail",
+                productCategory: brandName,
                 textProvider,
-                voiceoverLanguage,
+                voiceoverLanguage: activeLang,
                 voiceGender,
                 videoDuration: duration,
                 videoAspectRatio: aspectRatio,
@@ -726,70 +757,113 @@ Generate the detailed promotional voiceover script now:`;
         }
       }
 
-      // 3. High quality domain-aware fallback generator (pharmacy, POS, retail, business) with full duration scaling
+      // 3. High-Quality Domain-Aware Fallback Generator with Full Duration Scaling & Exact Brand Logic
       if (!generatedScript) {
-        const lower = promptToUse.toLowerCase();
-        const isPharmacy = lower.includes("pharmacy") || lower.includes("medicine") || lower.includes("chemist");
-        const isPOS = lower.includes("pos") || lower.includes("billing") || lower.includes("retail") || lower.includes("scan");
-
-        if (voiceoverLanguage === "hi") {
+        if (activeLang === "hi") {
           if (isPharmacy) {
             if (duration === 5) {
-              generatedScript = `धमाकेदार फार्मेसी बिलिंग! अब 1-क्लिक परचेस एंट्री और एक्सपायरी ट्रैकिंग करें सिर्फ 1 क्लिक में। आज ही फ्री डेमो लें! 🚀`;
+              generatedScript = `धमाकेदार फार्मेसी बिलिंग! 🚀 ${brandName} के साथ 1-क्लिक परचेस एंट्री और एक्सपायरी ट्रैकिंग। आज ही फ्री डेमो लें! ✨`;
+            } else if (duration === 10) {
+              generatedScript = `नमस्ते दोस्तों! पेश है ${brandName}। 🚀 सुपरफास्ट फार्मेसी बिलिंग, बैच-एक्सपायरी ट्रैकिंग और 1-क्लिक परचेस एंट्री। आज ही संपर्क करें! ✨`;
             } else if (duration === 15) {
-              generatedScript = `नमस्ते दोस्तों! पेश है स्मार्ट फार्मेसी बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। सुपरफास्ट बिलिंग, बैच और एक्सपायरी ट्रैकिंग, 1-क्लिक परचेस बिल स्कैनिंग और 100% जीएसटी कंप्लायंस। आज ही फ्री लाइव डेमो बुक करें! ✨`;
+              generatedScript = `नमस्ते दोस्तों! अपनी फार्मेसी को दें एक नई आधुनिक रफ्तार! 🚀 पेश है ${brandName}: सुपरफास्ट काउंटर बिलिंग, सटीक मेडिसिन इन्वेंटरी (बैच और एक्सपायरी ट्रैकिंग), 100% जीएसटी कंप्लायंस और सिर्फ 1-क्लिक में परचेस बिल स्कैनिंग। अपने वर्कफ़्लो को ऑटोमेट करें, बिल डेटा सुरक्षित सेव करें और समय बचाएं। आज ही संपर्क करें और पाएं फ्री लाइव डेमो! ✨`;
             } else if (duration === 30) {
-              generatedScript = `नमस्ते दोस्तों! क्या आप अपनी फार्मेसी बिलिंग और दवा इन्वेंटरी को लेकर परेशान हैं? पेश है Shiree POS ERP Pharmacy Billing सॉफ्टवेयर! 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, आसानी से मैनेज करें दवाइयों का स्टॉक, बैच नंबर और एक्सपायरी डेट्स। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और पाएं ऑटोमैटिक एंट्री। अपने मेडिकल स्टोर को बनाएं 100% डिजिटल और तेज। आज ही फ्री लाइव डेमो के लिए संपर्क करें! ✨`;
+              generatedScript = `नमस्ते दोस्तों! क्या आप अपनी फार्मेसी बिलिंग और दवा इन्वेंटरी को लेकर परेशान हैं? पेश है ${brandName}! 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, लेजर बारकोड स्कैनिंग से तुरंत बनाएं पक्के जीएसटी इनवॉइस। मेडिसिन स्टॉक, बैच नंबर और एक्सपायरी डेट को करें रियल-टाइम ट्रैक। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और कागजी बिलों को बनाएं डिजिटल रिकॉर्ड। अपनी फार्मेसी का समय बचाएं, गलतियों को दूर करें और मुनाफा बढ़ाएं। आज ही संपर्क करें और पाएं फ्री लाइव डेमो! ✨`;
             } else {
-              generatedScript = `नमस्ते दोस्तों! अपनी फार्मेसी और मेडिकल स्टोर को दें एक नई आधुनिक रफ्तार! पेश है Shiree POS ERP Pharmacy Billing – मेडिकल स्टोर्स के लिए भारत का सबसे भरोसेमंद बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, लेजर बारकोड स्कैनिंग से तुरंत बनाएं पक्के जीएसटी इनवॉइस। मेडिसिन स्टॉक, बैच नंबर और एक्सपायरी डेट को करें रियल-टाइम ट्रैक। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और कागजी बिलों को बनाएं डिजिटल रिकॉर्ड। अपनी फार्मेसी का समय बचाएं, गलतियों को दूर करें और मुनाफा बढ़ाएं। आज ही संपर्क करें और पाएं फ्री लाइव डेमो! ✨`;
+              generatedScript = `नमस्ते दोस्तों! अपनी फार्मेसी और मेडिकल स्टोर को दें एक नई आधुनिक रफ्तार! पेश है ${brandName} – मेडिकल स्टोर्स के लिए भारत का सबसे भरोसेमंद बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, लेजर बारकोड स्कैनिंग से तुरंत बनाएं पक्के जीएसटी इनवॉइस। मेडिसिन स्टॉक, बैच नंबर और एक्सपायरी डेट को करें रियल-टाइम ट्रैक। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और कागजी बिलों को बनाएं डिजिटल रिकॉर्ड। अपनी फार्मेसी का समय बचाएं, गलतियों को दूर करें और मुनाफा बढ़ाएं। हर काम होगा 100% ऑटोमैटिक और सुरक्षित। तो देर किस बात की? आज ही संपर्क करें और पाएं फ्री पर्सनलाइज्ड लाइव डेमो! ✨`;
             }
           } else if (isPOS) {
             if (duration === 5) {
-              generatedScript = `धमाकेदार रिटेल पीओएस! बारकोड स्कैनिंग और सुपरफास्ट बिलिंग अब 1-क्लिक में। आज ही शुरू करें! 🚀`;
+              generatedScript = `धमाकेदार रिटेल पीओएस! 🚀 ${brandName} के साथ बारकोड स्कैनिंग और सुपरफास्ट बिलिंग सिर्फ 1-क्लिक में। आज ही शुरू करें! ✨`;
+            } else if (duration === 10) {
+              generatedScript = `नमस्ते दोस्तों! पेश है ${brandName}। 🚀 बारकोड स्कैनिंग, रियल-टाइम स्टॉक इन्वेंटरी और 1-क्लिक परचेस बिल एंट्री। आज ही फ्री डेमो लें! ✨`;
             } else if (duration === 15) {
-              generatedScript = `नमस्ते दोस्तों! अपने रिटेल स्टोर को दें नई रफ्तार। पेश है स्मार्ट पीओएस बिलिंग सॉफ्टवेयर! बारकोड स्कैनिंग, रियल-टाइम इन्वेंटरी और 1-क्लिक परचेस एंट्री से बिलिंग करें बेहद आसान। आज ही अपनाएं और फ्री डेमो लें! ✨`;
+              generatedScript = `नमस्ते दोस्तों! अपने रिटेल स्टोर को दें नई रफ्तार। 🚀 पेश है ${brandName}: सुपरफास्ट बारकोड बिलिंग, रियल-टाइम इन्वेंटरी और 1-क्लिक परचेस एंट्री से बिलिंग करें बेहद आसान। 100% जीएसटी इनवॉइसिंग और पक्के बिलिंग रिकॉर्ड। आज ही अपनाएं और फ्री डेमो लें! ✨`;
             } else if (duration === 30) {
-              generatedScript = `नमस्ते दोस्तों! क्या आप अपने रिटेल स्टोर की बिलिंग और स्टॉक से परेशान हैं? पेश है ऑल-इन-वन स्मार्ट पीओएस बिलिंग सॉफ्टवेयर! 🚀 बारकोड स्कैनिंग से करें सुपरफास्ट बिलिंग, ऑटोमैटिक जीएसटी इनवॉइसिंग और रियल-टाइम स्टॉक मैनेजमेंट। 1-क्लिक में परचेस बिल एंट्री करें और अपने स्टोर की बिक्री बढ़ाएं। आज ही फ्री डेमो के लिए संपर्क करें! ✨`;
+              generatedScript = `नमस्ते दोस्तों! क्या आप अपने रिटेल स्टोर की बिलिंग और स्टॉक से परेशान हैं? पेश है ${brandName}! 🚀 बारकोड स्कैनिंग से करें सुपरफास्ट बिलिंग, ऑटोमैटिक जीएसटी इनवॉइसिंग और रियल-टाइम स्टॉक मैनेजमेंट। 1-क्लिक में परचेस बिल एंट्री करें, डेटा सेव करें और अपने स्टोर की बिक्री बढ़ाएं। आज ही फ्री डेमो के लिए संपर्क करें! ✨`;
             } else {
-              generatedScript = `नमस्ते दोस्तों! अपने रिटेल कारोबार को बनाएं स्मार्ट, आधुनिक और सुपरफास्ट! पेश है ऑल-इन-वन स्मार्ट पीओएस बिलिंग और स्टोर मैनेजमेंट सॉफ्टवेयर। 🚀 लेजर बारकोड स्कैनिंग के साथ काउंटर पर पाएं बिजली जैसी तेज बिलिंग। हर आइटम का स्टॉक, सेल्स रिपोर्ट और जीएसटी इनवॉइसिंग करें अपनी उंगलियों पर। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और इन्वेंटरी अपडेट करें। स्टोर चाहे छोटा हो या बड़ा, यह सॉफ्टवेयर आपके कारोबार को देगा नई ऊंचाई। आज ही कॉल करें और पाएं फ्री लाइव डेमो! ✨`;
+              generatedScript = `नमस्ते दोस्तों! अपने रिटेल कारोबार को बनाएं स्मार्ट, आधुनिक और सुपरफास्ट! 🚀 पेश है ${brandName} – भारत का सबसे भरोसेमंद रिटेल पीओएस बिलिंग और स्टोर मैनेजमेंट सॉफ्टवेयर। लेजर बारकोड स्कैनिंग के साथ काउंटर पर पाएं बिजली जैसी तेज बिलिंग। हर आइटम का स्टॉक, सेल्स रिपोर्ट और जीएसटी इनवॉइसिंग करें अपनी उंगलियों पर। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और इन्वेंटरी अपडेट करें। स्टोर चाहे छोटा हो या बड़ा, यह सॉफ्टवेयर आपके कारोबार को देगा नई ऊंचाई। आज ही कॉल करें और पाएं फ्री लाइव डेमो! ✨`;
             }
           } else {
             if (duration === 5) {
-              generatedScript = `धमाकेदार ऑफर! ${promptToUse.slice(0, 45)} अब सबसे आसान और तेज। आज ही शुरू करें! 🚀`;
+              generatedScript = `धमाकेदार ऑफर! 🚀 ${brandName} अब सबसे आसान और तेज। आज ही शुरू करें! ✨`;
+            } else if (duration === 10) {
+              generatedScript = `नमस्ते दोस्तों! पेश है ${brandName}। 🚀 स्मार्ट वर्कफ़्लो, ऑटोमेशन और हाई स्पीड के साथ। आज ही फ्री डेमो लें! ✨`;
             } else if (duration === 15) {
-              generatedScript = `धमाकेदार ऑफर! पेश है ${promptToUse.slice(0, 50)}। अपने बिजनेस की बिक्री और कस्टमर रीच बढ़ाएं सुपरफास्ट अंदाज में। बेहतरीन क्वालिटी और भरोसेमंद सर्विस। आज ही हमसे संपर्क करें! ✨`;
+              generatedScript = `धमाकेदार ऑफर! 🚀 पेश है ${brandName}। अपने बिजनेस की बिक्री और कस्टमर रीच बढ़ाएं सुपरफास्ट अंदाज में। बेहतरीन क्वालिटी, ऑटोमैटिक डेटा सेव और भरोसेमंद सर्विस। आज ही हमसे संपर्क करें! ✨`;
             } else if (duration === 30) {
-              generatedScript = `नमस्ते दोस्तों! क्या आप अपने बिजनेस को नई बुलंदी पर ले जाना चाहते हैं? पेश है ${promptToUse.slice(0, 60)}! 🚀 आधुनिक तकनीक, 100% एक्यूरेसी और आसान ऑटोमेशन के साथ अपने रोजमर्रा के काम को बनाएं सुपरफास्ट। अपने ग्राहकों को दें बेहतरीन अनुभव और बढ़ाएं अपनी कमाई। अधिक जानकारी और स्पेशल ऑफर के लिए आज ही संपर्क करें! ✨`;
+              generatedScript = `नमस्ते दोस्तों! क्या आप अपने बिजनेस को नई बुलंदी पर ले जाना चाहते हैं? पेश है ${brandName}! 🚀 आधुनिक तकनीक, 100% एक्यूरेसी और आसान ऑटोमेशन के साथ अपने रोजमर्रा के काम को बनाएं सुपरफास्ट। अपने ग्राहकों को दें बेहतरीन अनुभव और बढ़ाएं अपनी कमाई। अधिक जानकारी और स्पेशल ऑफर के लिए आज ही संपर्क करें! ✨`;
             } else {
-              generatedScript = `नमस्ते दोस्तों! अपने बिजनेस को डिजिटल बनाने और सेल्स को कई गुना बढ़ाने का शानदार मौका! पेश है ${promptToUse.slice(0, 70)}। 🚀 आधुनिक फीचर्स, सुपरफास्ट स्पीड और आसान यूजर इंटरफेस के साथ अब हर काम होगा चुटकियों में। आपका समय बचेगा, उत्पादकता बढ़ेगी और बिजनेस पहुंचेगा नए मुकाम पर। तो देर किस बात की? आज ही विजिट करें या नीचे दिए गए नंबर पर तुरंत मैसेज भेजें और पाएं स्पेशल डिस्काउंट ऑफर! ✨`;
+              generatedScript = `नमस्ते दोस्तों! अपने बिजनेस को डिजिटल बनाने और सेल्स को कई गुना बढ़ाने का शानदार मौका! 🚀 पेश है ${brandName}। आधुनिक फीचर्स, सुपरफास्ट स्पीड और आसान यूजर इंटरफेस के साथ अब हर काम होगा चुटकियों में। आपका समय बचेगा, उत्पादकता बढ़ेगी और बिजनेस पहुंचेगा नए मुकाम पर। तो देर किस बात की? आज ही विजिट करें या तुरंत मैसेज भेजें और पाएं स्पेशल डिस्काउंट ऑफर! ✨`;
             }
           }
-        } else if (voiceoverLanguage === "gu") {
+        } else if (activeLang === "gu") {
           if (isPharmacy) {
-            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે સ્માર્ટ ફાર્મસી બિલિંગ અને સ્ટોક મેનેજમેન્ટ સોલ્યુશન. 🚀 માત્ર ૧-ક્લિકમાં પર્ચેઝ બિલ સ્કેન કરો, એક્સપાયરી ડેટ ટ્રેક કરો અને સુપરફાસ્ટ જીએસટી બિલિંગ મેળવો. તમારી ફાર્મસી બનાવો ૧૦૦% ડિજિટલ. આજે જ ફ્રી ડેમો માટે સંપર્ક કરો! ✨`;
+            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${brandName}. 🚀 સુપરફાસ્ટ ફાર્મસી બિલિંગ, દવાઓનો સચોટ સ્ટોક (બેચ અને એક્સપાયરી ટ્રેકિંગ), ૧૦૦% જીએસટી કમ્પ્લાયન્સ અને માત્ર ૧-ક્લિકમાં પર્ચેઝ બિલ સ્કેનિંગ. તમારી ફાર્મસી બનાવો સંપૂર્ણ ડિજિટલ અને સમય બચાવો. આજે જ ફ્રી લાઇવ ડેમો માટે સંપર્ક કરો! ✨`;
           } else {
-            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${promptToUse.slice(0, 60)}. તમારા બિઝનેસ માટે સ્માર્ટ, વિશ્વસનીય અને સુપરફાસ્ટ સોલ્યુશન. ગ્રાહકો વધારો અને સેલ્સ બમણી કરો. આજે જ ફ્રી ડેમો મેળવો! ✨`;
+            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${brandName}. 🚀 તમારા બિઝનેસ માટે સ્માર્ટ, વિશ્વસનીય અને સુપરફાસ્ટ સોલ્યુશન. ગ્રાહકો વધારો અને સેલ્સ બમણી કરો. આજે જ ફ્રી ડેમો મેળવો! ✨`;
+          }
+        } else if (activeLang === "ur") {
+          if (isPharmacy) {
+            generatedScript = `محترم دوستو! پیش ہے ${brandName}۔ 🚀 فارمیسی اور میڈیکل اسٹورز کے لیے تیز رفتار بلنگ، میڈیسن اسٹاک، بیچ نمبر، ایکسپائری ڈیٹ ٹریکنگ اور صرف 1-کلک میں پرچیز بل اسکیننگ۔ آج ہی رابطہ کریں اور مفت لائیو ڈیمو حاصل کریں! ✨`;
+          } else {
+            generatedScript = `محترم دوستو! پیش ہے ${brandName}۔ 🚀 آپ کے کاروبار کے لیے ایک اسمارٹ، تیز رفتار اور خودکار حل۔ آج ہی مفت لائیو ڈیمو حاصل کریں! ✨`;
+          }
+        } else if (activeLang === "ar") {
+          if (isPharmacy) {
+            generatedScript = `مرحباً بكم! نقدم لكم ${brandName}۔ 🚀 فواتير صيدلانية فائقة السرعة، إدارة ذكية لمخزون الأدوية، تتبع تواريخ الصلاحية والتشغيلات، ومسح فواتير الشراء بنقرة واحدة. ابدأ اليوم واحصل على عرض تجريبي مجاني! ✨`;
+          } else {
+            generatedScript = `مرحباً بكم! نقدم لكم ${brandName}۔ 🚀 الحل الذكي والمتكامل لتسريع أعمالكم وزيادة المبيعات بكل سهولة. تواصلوا معنا اليوم للحصول على عرض تجريبي! ✨`;
           }
         } else {
+          // English (Default for isEnglishPrompt)
           if (isPharmacy) {
             if (duration === 5) {
-              generatedScript = `Elevate your pharmacy! 🚀 Fast billing, expiry tracking & 1-click purchase entry. Get your demo! ✨`;
+              generatedScript = `Elevate your pharmacy! 🚀 Fast billing, batch/expiry tracking & 1-click purchase entry with ${brandName}. Get your free demo! ✨`;
+            } else if (duration === 10) {
+              generatedScript = `Elevate your pharmacy! 🚀 Discover ${brandName}: lightning-fast billing, expiry tracking & 1-click scan purchase entry. Experience innovation today! ✨`;
             } else if (duration === 15) {
-              generatedScript = `Elevate your pharmacy! 🚀 Discover smart Pharmacy Billing: lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry. Experience innovation today! Contact us for a live demo. ✨`;
+              generatedScript = `Elevate your pharmacy! 🚀 Discover ${brandName}: lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry. Automate your workflow for unmatched accuracy & save bill data effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
             } else if (duration === 30) {
-              generatedScript = `Elevate your pharmacy! 🚀 Discover Shiree POS ERP Pharmacy Billing: lightning-fast counter billing, precise medicine inventory with automated batch and expiry tracking, 100% GST compliance, and 1-click scan purchase entry. Automate your workflow for unmatched accuracy and save bill data effortlessly. Experience innovation today! Contact us now for a live demo. ✨`;
+              generatedScript = `Elevate your pharmacy! 🚀 Discover ${brandName}: lightning-fast counter billing, precise medicine inventory with automated batch and expiry tracking, 100% GST compliance, and 1-click scan purchase entry. Automate your daily workflow for unmatched accuracy and save bill data effortlessly. Transform your pharmacy operations and boost profitability. Experience innovation today! Contact us now for a live demo. ✨`;
             } else {
-              generatedScript = `Elevate your pharmacy and medical store to the next level! 🚀 Introducing Shiree POS ERP Pharmacy Billing – the all-in-one software designed for modern pharmacy retailers. Experience lightning-fast counter billing with laser barcode scanning. Seamlessly track your complete medicine inventory with automated batch numbers and expiry date alerts. Ensure 100% accurate GST invoicing and convert physical bills into digital records with 1-click scan purchase entry. Automate daily operations, eliminate billing errors, and save vital bill data effortlessly. Transform your business efficiency today! Contact us now for a free personalized live demo. ✨`;
+              generatedScript = `Elevate your pharmacy and medical store to the next level! 🚀 Introducing ${brandName} – the ultimate all-in-one software engineered for modern pharmacy retailers and chemists. Experience lightning-fast counter billing with instant laser barcode scanning. Seamlessly track your complete medicine inventory with automated batch numbers and real-time expiry date alerts so you never lose stock value. Ensure 100% accurate GST-compliant invoicing, and convert paper supplier bills into digital records with our groundbreaking 1-click scan purchase entry. Automate your daily workflow, eliminate manual billing errors, and save vital bill data effortlessly. Save hours every single day, delight your customers with superfast checkout, and maximize your business profits. Experience innovation today! Contact us right now for a personalized live demo and special onboarding offer. ✨`;
+            }
+          } else if (isPOS) {
+            if (duration === 5) {
+              generatedScript = `Elevate your retail store! 🚀 Discover ${brandName}: lightning-fast barcode checkout & real-time stock inventory. Get started today! ✨`;
+            } else if (duration === 10) {
+              generatedScript = `Elevate your business! 🚀 Discover ${brandName}: fast barcode billing, inventory management & 1-click purchase entry. Contact us today! ✨`;
+            } else if (duration === 15) {
+              generatedScript = `Elevate your business! 🚀 Discover ${brandName}: lightning-fast barcode billing, real-time inventory management, GST compliance & 1-click scan purchase entry. Automate your workflow for unmatched accuracy & save bill data effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+            } else if (duration === 30) {
+              generatedScript = `Elevate your business to new heights! 🚀 Discover ${brandName}: lightning-fast POS counter billing, comprehensive stock inventory tracking, instant GST invoicing, and 1-click purchase bill entry. Automate daily retail operations for unmatched accuracy, eliminate manual errors, and scale your sales effortlessly. Experience innovation today! Contact us now for a live demo. ✨`;
+            } else {
+              generatedScript = `Transform your retail store operations and accelerate your business growth! 🚀 Introducing ${brandName} – the ultimate smart Point of Sale (POS) and inventory management software engineered for retail store owners. Experience lightning-fast barcode checkout that keeps customer queues moving. Manage real-time stock levels, automated low-inventory alerts, multi-category tracking, and seamless GST invoice generation. Convert physical purchase invoices into digital inventory in seconds with 1-click scan purchase entry. Eliminate billing discrepancies, save hours every day, and make data-driven decisions that boost your bottom line. Contact us today for a free exclusive live demo! ✨`;
+            }
+          } else if (isMarketingApp) {
+            if (duration === 5) {
+              generatedScript = `Elevate your marketing! 🚀 1-click WhatsApp campaigns & stunning post templates with ${brandName}. Try it today! ✨`;
+            } else if (duration === 10) {
+              generatedScript = `Elevate your reach! 🚀 Discover ${brandName}: instant social media posters, promotional videos & WhatsApp marketing campaigns. ✨`;
+            } else if (duration === 15) {
+              generatedScript = `Elevate your marketing! 🚀 Discover ${brandName}: 1-click WhatsApp campaigns, stunning social media posters, and promotional video ads. Automate your customer outreach & grow your sales effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+            } else if (duration === 30) {
+              generatedScript = `Elevate your marketing to new heights! 🚀 Discover ${brandName} – the all-in-one WhatsApp Marketing and Social Media Post Creation Application. Create stunning festive templates, professional business banners, and video promotional ads in seconds. Launch high-converting WhatsApp marketing campaigns and reach thousands of customers instantly. Experience innovation today! Contact us now for a live demo. ✨`;
+            } else {
+              generatedScript = `Transform your digital marketing and supercharge your customer growth! 🚀 Introducing ${brandName} – India's most trusted WhatsApp Marketing and Social Media Content Creation Application. Easily design scroll-stopping promotional banners, holiday greetings, and high-converting video advertisements with zero design skills required. Automate personalized WhatsApp broadcasts, engage your customer base, and drive record sales. Save time, scale your brand identity, and stand out from the competition. Contact us today for an exclusive live demo and special promotional package! ✨`;
             }
           } else {
             if (duration === 5) {
-              generatedScript = `Elevate your business! 🚀 Discover ${promptToUse.slice(0, 40)}. Fast, smart, and automated. Get started today! ✨`;
+              generatedScript = `Elevate your business! 🚀 Discover ${brandName}. Fast, smart, and automated. Get started today! ✨`;
+            } else if (duration === 10) {
+              generatedScript = `Elevate your operations! 🚀 Discover ${brandName}: lightning-fast workflow, automated data processing & seamless management. ✨`;
             } else if (duration === 15) {
-              generatedScript = `Elevate your business! 🚀 Discover ${promptToUse.slice(0, 50)}: lightning-fast workflow, automated data entry, and smart management. Automate your work effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+              generatedScript = `Elevate your business! 🚀 Discover ${brandName}: lightning-fast workflow, automated data entry, and seamless management. Automate your work effortlessly for unmatched accuracy. Experience innovation today! Contact us for a live demo. ✨`;
             } else if (duration === 30) {
-              generatedScript = `Elevate your business to new heights! 🚀 Discover ${promptToUse.slice(0, 60)}: powerful workflow automation, instant data processing, and seamless management tools designed to scale your efficiency. Save hours of manual effort and delight your customers with exceptional speed. Experience innovation today! Contact us now for a live demo. ✨`;
+              generatedScript = `Elevate your business to new heights! 🚀 Discover ${brandName}: powerful workflow automation, instant data processing, and seamless management tools designed to scale your efficiency. Save hours of manual effort, eliminate mistakes, and delight your clients with exceptional speed. Experience innovation today! Contact us now for a live demo. ✨`;
             } else {
-              generatedScript = `Transform your business operations and accelerate your growth! 🚀 Introducing ${promptToUse.slice(0, 70)} – the ultimate smart solution engineered for speed, accuracy, and effortless automation. From instant data capture to comprehensive analytics and error-free execution, streamline every aspect of your daily workflow. Save time, maximize profitability, and stay ahead of the competition. Contact our team today to get started with an exclusive live demo! ✨`;
+              generatedScript = `Transform your business operations and accelerate your growth! 🚀 Introducing ${brandName} – the ultimate smart solution engineered for speed, accuracy, and effortless automation. From instant data capture to comprehensive analytics and error-free execution, streamline every aspect of your daily workflow. Save time, maximize profitability, and stay ahead of the competition. Contact our team today to get started with an exclusive live demo! ✨`;
             }
           }
         }
@@ -799,10 +873,56 @@ Generate the detailed promotional voiceover script now:`;
       setVoiceAudioBase64(null);
       setVoiceAudioBlob(null);
 
-      // Update video motion prompt with high quality commercial camera description
-      setVideoPrompt(`Cinematic commercial promotional showcase for ${promptToUse.slice(0, 70)}, high-end studio lighting, 4k ultra-realistic motion, aspect ratio ${aspectRatio}`);
+      // Generate rich, detailed, multi-scene 4K video motion prompt matching domain & brand
+      let detailedMotionPrompt = "";
+      if (isPharmacy) {
+        detailedMotionPrompt = [
+          `Cinematic dynamic commercial video advertisement demonstrating ${brandName} in a modern retail pharmacy store. 4K ultra-realistic commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
+          `MULTI-SCENE MOTION SEQUENCE:`,
+          `Scene 1 (Store Opening & Aisle Pan): Smooth cinematic camera dolly gliding through modern pharmacy aisles with organized medicine racks, panning smoothly toward the well-lit billing counter.`,
+          `Scene 2 (Fast Barcode Billing): Pharmacist holding laser barcode scanner, scanning medicine box with crisp red laser line, demonstrating fast retail pharmacy billing workflow.`,
+          `Scene 3 (Stock & Batch Management): Camera tracks across medicine inventory shelves showing organized medicine cartons, batch numbers, and stock management organization.`,
+          `Scene 4 (Expiry Date Tracking): Clear view of billing counter desktop and tablet interface displaying expiry date management, batch verification, and inventory control.`,
+          `Scene 5 (1-Click Purchase Scan): Demonstration of 1-click purchase bill scanning where physical purchase invoice is scanned into digital automated purchase bill entry.`,
+          `Scene 6 (Hero Branding & Counter Shot): Wide cinematic hero shot of pharmacy billing counter with clean negative space for ${brandName} branding and animated call-to-action text overlay.`,
+          `MOTION DIRECTIVES: Continuous dynamic motion with smooth dolly forward, sweeping panning shots across medicine shelves, and close-up tracking shots of barcode scanning throughout ${duration}s runtime.`
+        ].join(" ");
+      } else if (isPOS) {
+        detailedMotionPrompt = [
+          `Cinematic dynamic commercial video advertisement demonstrating ${brandName} Retail POS and Store Management Software. 4K commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
+          `MULTI-SCENE MOTION SEQUENCE:`,
+          `Scene 1: Smooth camera dolly in introducing retail checkout counter and modern desktop running ${brandName} POS system.`,
+          `Scene 2: Retail operator scanning product barcode with active red laser line, demonstrating ultra-fast retail billing workflow.`,
+          `Scene 3: Panning shot across POS monitor displaying real-time stock levels, inventory tracking, and sales analytics charts.`,
+          `Scene 4: Instant GST invoice calculation on screen and thermal receipt printer swiftly printing clean receipt.`,
+          `Scene 5: Wide hero shot of retail counter with clean negative space for ${brandName} branding and call-to-action overlay.`,
+          `MOTION DIRECTIVES: Continuous dynamic motion throughout ${duration}s runtime with smooth camera dolly forward, sweeping panning shots, and natural operator actions.`
+        ].join(" ");
+      } else if (isMarketingApp) {
+        detailedMotionPrompt = [
+          `Cinematic dynamic commercial video advertisement showcasing ${brandName} - WhatsApp Marketing & Social Media Post App. 4K commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
+          `MULTI-SCENE MOTION SEQUENCE:`,
+          `Scene 1: Camera dolly in introducing bold ${brandName} app branding with smooth gradient light sweeps and modern app icon animation.`,
+          `Scene 2: Smartphone screen showing marketing message composer, contact targeting, and social media poster creation.`,
+          `Scene 3: Smooth animated UI transition showing one-click template customization and video promo previews.`,
+          `Scene 4: Wide hero workspace shot of smartphone alongside desktop marketing dashboard with clean negative space for ${brandName} branding and call-to-action.`,
+          `MOTION DIRECTIVES: Fluid continuous multi-frame motion throughout ${duration}s runtime with zero static freeze frames.`
+        ].join(" ");
+      } else {
+        detailedMotionPrompt = [
+          `Cinematic commercial promotional showcase for ${brandName}. Ultra-high definition 4K commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
+          `MULTI-SCENE MOTION SEQUENCE:`,
+          `Scene 1: Sleek camera dolly introducing ${brandName} modern commercial showcase.`,
+          `Scene 2: Dynamic macro camera tracking shot across workflow features and high-speed execution.`,
+          `Scene 3: Smooth animated UI transition showing 1-click automation and instant processing.`,
+          `Scene 4: Wide hero shot with elegant studio lighting and clean negative space for ${brandName} branding and bold call-to-action.`,
+          `MOTION DIRECTIVES: Fluid continuous multi-frame motion throughout ${duration}s runtime with zero static freeze frames.`
+        ].join(" ");
+      }
 
-      toast.success("Detailed promotional voice script generated! Click 'Preview' to hear the voiceover.");
+      setVideoPrompt(detailedMotionPrompt);
+
+      toast.success("Detailed promotional voice script and 4K motion prompt generated! Click 'Preview' to hear the voiceover.");
     } catch (err: unknown) {
       console.error("Generate script error:", err);
       const msg = err instanceof Error ? err.message : String(err);
