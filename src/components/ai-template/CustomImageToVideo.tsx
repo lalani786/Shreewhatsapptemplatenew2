@@ -813,6 +813,140 @@ Generate the detailed promotional voiceover script now:`;
   };
 
   // ---------------------------------------------------------------------------
+  // Helper: Retrieve stored Runway API Key
+  // ---------------------------------------------------------------------------
+  const getStoredRunwayKey = async (): Promise<string> => {
+    const local = localStorage.getItem("runway_api_key");
+    if (local && local.trim()) return local.trim();
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (user) {
+        const { data } = await supabase
+          .from("api_credentials")
+          .select("runway_api_key")
+          .eq("user_id", user.id)
+          .maybeSingle();
+        const key = (data as any)?.runway_api_key;
+        if (key && typeof key === "string" && key.trim()) {
+          return key.trim();
+        }
+      }
+    } catch (err) {
+      console.warn("Could not check api_credentials for runway key:", err);
+    }
+    return "";
+  };
+
+  // ---------------------------------------------------------------------------
+  // Helper: Direct Runway Gen-4 Turbo Video Generation
+  // ---------------------------------------------------------------------------
+  const generateRunwayGen4Direct = async (options: {
+    apiKey: string;
+    imageUrl: string;
+    promptText: string;
+    durationSeconds: number;
+    aspectRatio: string;
+    onProgress?: (pct: number, status: string) => void;
+  }): Promise<string | null> => {
+    const { apiKey, imageUrl, promptText, durationSeconds, aspectRatio, onProgress } = options;
+    const cleanKey = apiKey.replace(/^Bearer\s+/i, "").trim();
+    const runwayRatio = aspectRatio === "9:16" ? "768:1280" : aspectRatio === "1:1" ? "1024:1024" : "1280:768";
+    const runwayDuration = durationSeconds >= 10 ? 10 : 5;
+
+    const isImageToVideo = Boolean(imageUrl && (imageUrl.startsWith("https://") || imageUrl.startsWith("http://")));
+    const endpointPath = isImageToVideo ? "/v1/image_to_video" : "/v1/text_to_video";
+
+    const requestBody: Record<string, any> = {
+      promptText: promptText || "Cinematic high quality commercial advertisement video",
+      model: isImageToVideo ? "gen4_turbo" : "gen4.5",
+      duration: runwayDuration,
+      ratio: runwayRatio,
+    };
+    if (isImageToVideo) {
+      requestBody.promptImage = imageUrl;
+    }
+
+    const candidateBases = import.meta.env.DEV
+      ? ["/api/runway-dev", "/api/runway", "https://api.dev.runwayml.com", "https://api.runwayml.com"]
+      : ["https://api.dev.runwayml.com", "https://api.runwayml.com"];
+
+    let chosenBase = candidateBases[0];
+    let res: Response | null = null;
+    let lastError = "";
+
+    for (const base of candidateBases) {
+      try {
+        const attempt = await fetch(`${base}${endpointPath}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${cleanKey}`,
+            "Content-Type": "application/json",
+            "X-Runway-Version": "2024-09-13",
+          },
+          body: JSON.stringify(requestBody),
+        });
+
+        if (attempt.ok) {
+          res = attempt;
+          chosenBase = base;
+          break;
+        }
+
+        const errText = await attempt.text();
+        if (errText.includes("Incorrect hostname for API key")) {
+          lastError = errText;
+          continue;
+        }
+        lastError = errText;
+        break;
+      } catch (e: any) {
+        lastError = e?.message || String(e);
+      }
+    }
+
+    if (!res || !res.ok) {
+      throw new Error(`Runway Gen-4 API error: ${lastError.slice(0, 160)}`);
+    }
+
+    const taskData = await res.json();
+    const taskId = taskData.id;
+    if (!taskId) throw new Error("Runway did not return a valid task ID");
+
+    onProgress?.(30, "Runway Gen-4 AI animating video frames...");
+
+    for (let i = 0; i < 45; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      try {
+        const checkRes = await fetch(`${chosenBase}/v1/tasks/${taskId}`, {
+          headers: {
+            Authorization: `Bearer ${cleanKey}`,
+            "X-Runway-Version": "2024-09-13",
+          },
+        });
+
+        if (checkRes.ok) {
+          const checkData = await checkRes.json();
+          if (checkData.status === "SUCCEEDED" && checkData.output?.[0]) {
+            return checkData.output[0];
+          }
+          if (checkData.status === "FAILED") {
+            throw new Error(`Runway video failed: ${checkData.failure || "Generation failed"}`);
+          }
+          if (checkData.progress) {
+            const pct = Math.min(95, 30 + Math.round(checkData.progress * 65));
+            onProgress?.(pct, `Runway Gen-4 animating... ${Math.round(checkData.progress * 100)}%`);
+          }
+        }
+      } catch (pollErr: any) {
+        if (pollErr.message?.includes("Runway video failed")) throw pollErr;
+        console.warn("Polling warning:", pollErr);
+      }
+    }
+
+    throw new Error("Runway video generation timed out");
+  };
+
+  // ---------------------------------------------------------------------------
   // Video Generation Handler
   // ---------------------------------------------------------------------------
   const handleGenerateVideo = async () => {
@@ -879,7 +1013,7 @@ Generate the detailed promotional voiceover script now:`;
         console.warn("Storage upload note (will continue with composition URL):", uploadErr);
       }
 
-      // 2. If a cloud provider is selected or auto mode with cloud keys
+      // 2. Cloud AI Video Generation
       const hasCloudProvider =
         selectedProvider === "runway" ||
         selectedProvider === "veo" ||
@@ -889,62 +1023,85 @@ Generate the detailed promotional voiceover script now:`;
         selectedProvider === "pexels";
 
       if (hasCloudProvider || selectedProvider === "auto") {
-        setGenerationStatusText(`Calling ${selectedProvider.toUpperCase()} image-to-video service...`);
-        try {
-          const { data: cloudRes, error: edgeErr } = await supabase.functions.invoke("image-to-video", {
-            body: {
-              prompt: videoPrompt,
-              image: storedImageUrl,
-              provider: selectedProvider,
-              aspectRatio,
+        const runwayKey = await getStoredRunwayKey();
+
+        // 2a. Direct Runway Gen-4 Turbo execution when Runway is selected and key is present
+        if ((selectedProvider === "runway" || selectedProvider === "auto") && runwayKey) {
+          try {
+            setGenerationStatusText("Calling Runway Gen-4 AI engine directly...");
+            const directUrl = await generateRunwayGen4Direct({
+              apiKey: runwayKey,
+              imageUrl: storedImageUrl,
+              promptText: videoPrompt,
               durationSeconds: duration,
-              motionStyle,
-              cameraMovement,
-            },
-          });
-
-          if (!edgeErr && cloudRes?.success && cloudRes?.videoUrl) {
-            finalVideoUrl = cloudRes.videoUrl;
-            usedProvider = cloudRes.provider || selectedProvider;
-            usedModel = cloudRes.model || "Cloud AI Video";
-            setGenerationProgress(100);
-          } else if (cloudRes?.error) {
-            const errorMsg = String(cloudRes.error);
-            const isRestrictedOrSelfHosted =
-              errorMsg.includes("allowlist") ||
-              errorMsg.includes("self-hosted") ||
-              errorMsg.includes("not hosted") ||
-              errorMsg.includes("not found for API version") ||
-              errorMsg.includes("not supported for predictLongRunning") ||
-              errorMsg.includes("404");
-
-            if (isRestrictedOrSelfHosted || selectedProvider === "auto") {
-              toast.warning(
-                `${selectedProvider === "veo" ? "Google Veo requires Vertex AI allowlist access" : selectedProvider === "nvidia" ? "NVIDIA Cosmos requires a self-hosted GPU container" : "Cloud video service unavailable"}. Rendering with Built-in High-Speed MP4 Engine...`,
-                { duration: 6000 }
-              );
-              // Fall through to Client-side Motion & Camera Engine
-            } else {
-              throw new Error(cloudRes.error);
+              aspectRatio,
+              onProgress: (pct, text) => {
+                setGenerationProgress(pct);
+                setGenerationStatusText(text);
+              },
+            });
+            if (directUrl) {
+              finalVideoUrl = directUrl;
+              usedProvider = "runway";
+              usedModel = "Runway Gen-4 Turbo";
+              setGenerationProgress(100);
+            }
+          } catch (directRunwayErr) {
+            console.warn("Direct Runway Gen-4 call note:", directRunwayErr);
+            if (selectedProvider === "runway") {
+              toast.info("Direct Runway Gen-4 note: " + (directRunwayErr instanceof Error ? directRunwayErr.message : "check network/quota") + ". Trying cloud gateway...");
             }
           }
-        } catch (cloudErr: unknown) {
-          const errMsg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-          const isRestrictedOrSelfHosted =
-            errMsg.includes("allowlist") ||
-            errMsg.includes("self-hosted") ||
-            errMsg.includes("not hosted") ||
-            errMsg.includes("not found for API version") ||
-            errMsg.includes("not supported for predictLongRunning") ||
-            errMsg.includes("404");
+        }
 
-          if (isRestrictedOrSelfHosted || selectedProvider === "auto") {
-            toast.warning(
-              `${selectedProvider === "veo" ? "Google Veo requires Vertex AI allowlist access" : selectedProvider === "nvidia" ? "NVIDIA Cosmos requires a self-hosted GPU container" : "Cloud video service unavailable"}. Rendering with Built-in High-Speed MP4 Engine...`,
-              { duration: 6000 }
-            );
-          } else {
-            throw cloudErr;
+        // 2b. If direct Runway was not used or did not produce a URL, invoke edge function
+        if (!finalVideoUrl) {
+          setGenerationStatusText(`Calling ${selectedProvider.toUpperCase()} image-to-video service...`);
+          try {
+            const { data: cloudRes, error: edgeErr } = await supabase.functions.invoke("image-to-video", {
+              body: {
+                prompt: videoPrompt,
+                image: storedImageUrl,
+                provider: selectedProvider,
+                aspectRatio,
+                durationSeconds: duration,
+                motionStyle,
+                cameraMovement,
+                model: "gen4_turbo",
+                apiKey: runwayKey || undefined,
+              },
+            });
+
+            if (!edgeErr && cloudRes?.success && cloudRes?.videoUrl) {
+              finalVideoUrl = cloudRes.videoUrl;
+              usedProvider = cloudRes.provider || selectedProvider;
+              usedModel = cloudRes.model || "Cloud AI Video";
+              setGenerationProgress(100);
+            } else {
+              const rawError = String(cloudRes?.error || edgeErr?.message || "");
+              const isSunsetOrDeprecated =
+                rawError.includes("gen3a_turbo") ||
+                rawError.includes("deprecated") ||
+                rawError.includes("sunset") ||
+                rawError.includes("no longer accepts new generations");
+
+              if (isSunsetOrDeprecated) {
+                toast.warning(
+                  "Runway Gen-3 was sunset by provider (gen3a_turbo retired). Rendering seamlessly with Built-in High-Speed MP4 Engine...",
+                  { duration: 6000 }
+                );
+              } else if (rawError) {
+                toast.warning(
+                  `${selectedProvider === "veo" ? "Google Veo requires Vertex AI allowlist access" : selectedProvider === "nvidia" ? "NVIDIA Cosmos requires a self-hosted GPU container" : "Cloud video gateway: " + rawError.slice(0, 90)}. Rendering with Built-in High-Speed MP4 Engine...`,
+                  { duration: 6000 }
+                );
+              }
+              // Do NOT throw! Fall through to Built-in High-Speed MP4 Engine
+            }
+          } catch (cloudErr: unknown) {
+            console.warn("Cloud video invocation note:", cloudErr);
+            toast.warning("Cloud video gateway unavailable. Seamlessly rendering with Built-in High-Speed MP4 Engine...", { duration: 5000 });
+            // Do NOT throw! Fall through to Built-in High-Speed MP4 Engine
           }
         }
       }
