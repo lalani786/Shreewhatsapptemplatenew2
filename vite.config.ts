@@ -106,46 +106,6 @@ export default defineConfig(() => ({
   build: {
     target: "es2020",
     sourcemap: false,
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          if (id.includes("node_modules")) {
-            // Core React runtime
-            if (
-              id.includes("/react/") ||
-              id.includes("/react-dom/") ||
-              id.includes("/react-router-dom/") ||
-              id.includes("/scheduler/")
-            ) {
-              return "vendor-react";
-            }
-            // Supabase backend client
-            if (id.includes("/@supabase/")) {
-              return "vendor-supabase";
-            }
-            // TanStack React Query
-            if (id.includes("/@tanstack/")) {
-              return "vendor-query";
-            }
-            // Charting & visualizations (Analytics only)
-            if (id.includes("/recharts/") || id.includes("/d3-") || id.includes("/victory-vendor/")) {
-              return "vendor-charts";
-            }
-            // Large video resumable upload client (TUS protocol)
-            if (id.includes("/tus-js-client/")) {
-              return "vendor-tus";
-            }
-            // Radix UI components
-            if (id.includes("/@radix-ui/")) {
-              return "vendor-radix";
-            }
-            // Lucide icons
-            if (id.includes("/lucide-react/")) {
-              return "vendor-lucide";
-            }
-          }
-        },
-      },
-    },
+    chunkSizeWarningLimit: 1000,
   },
 }));
