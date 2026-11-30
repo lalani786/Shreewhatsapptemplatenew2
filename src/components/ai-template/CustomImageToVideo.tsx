@@ -116,6 +116,8 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
   // Image upload state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string>("");
+  const [imageUrlInput, setImageUrlInput] = useState<string>("");
+  const [isLoadingImageUrl, setIsLoadingImageUrl] = useState<boolean>(false);
   const [imageMetadata, setImageMetadata] = useState<{
     name: string;
     sizeKb: number;
@@ -346,6 +348,96 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     }
   };
 
+  const handleLoadImageUrl = async () => {
+    const url = imageUrlInput.trim();
+    if (!url) {
+      toast.error("Please enter an image URL");
+      return;
+    }
+    if (!/^https?:\/\//i.test(url)) {
+      toast.error("Please enter a valid HTTP/HTTPS URL");
+      return;
+    }
+
+    setIsLoadingImageUrl(true);
+    toast.info("Loading image from URL...");
+
+    try {
+      // 1. Fetch image as blob
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP error ${res.status}`);
+      const blob = await res.blob();
+      if (!blob.type.startsWith("image/")) {
+        throw new Error("The URL does not point to a valid image file");
+      }
+
+      const filename = url.split("/").pop()?.split("?")[0] || `image_${Date.now()}.png`;
+      const file = new File([blob], filename, { type: blob.type || "image/png" });
+      await handleFileSelect(file);
+      setImageUrlInput("");
+      toast.success("Image successfully loaded from URL!");
+    } catch (err: unknown) {
+      console.warn("Direct fetch failed, attempting cross-origin image loading:", err);
+      // Fallback: Test loading via Image object
+      try {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error("Image failed to load"));
+          img.src = url;
+        });
+
+        // Convert to canvas and then blob/file
+        const canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(img, 0, 0);
+          canvas.toBlob((b) => {
+            if (b) {
+              const filename = url.split("/").pop()?.split("?")[0] || `image_${Date.now()}.png`;
+              const file = new File([b], filename, { type: "image/png" });
+              handleFileSelect(file);
+              setImageUrlInput("");
+              toast.success("Image successfully loaded from URL!");
+            } else {
+              // Direct URL preview fallback
+              setImagePreviewUrl(url);
+              setSelectedFile(null);
+              const width = img.naturalWidth || 1080;
+              const height = img.naturalHeight || 1080;
+              const orientation: "Portrait" | "Landscape" | "Square" =
+                height > width * 1.05 ? "Portrait" : width > height * 1.05 ? "Landscape" : "Square";
+              setImageMetadata({
+                name: url.split("/").pop()?.slice(0, 30) || "Remote Image",
+                sizeKb: 0,
+                width,
+                height,
+                orientation,
+              });
+              if (orientation === "Portrait" && aspectRatio !== "9:16") {
+                setAspectRatio("9:16");
+              } else if (orientation === "Landscape" && aspectRatio !== "16:9") {
+                setAspectRatio("16:9");
+              } else if (orientation === "Square" && aspectRatio !== "1:1") {
+                setAspectRatio("1:1");
+              }
+              setImageUrlInput("");
+              toast.success("Image successfully loaded!");
+            }
+          }, "image/png");
+        }
+      } catch (canvasErr) {
+        console.error("Image URL load error:", canvasErr);
+        toast.error("Could not load image from URL. Please check the URL or upload the file directly.");
+      }
+    } finally {
+      setIsLoadingImageUrl(false);
+    }
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragOver(false);
@@ -466,9 +558,32 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
         throw new Error("Unable to synthesize audio. Check network connection or API Setup.");
       }
     } catch (err: unknown) {
-      console.error("Voice preview error:", err);
-      const msg = err instanceof Error ? err.message : String(err);
-      toast.error(msg || "Failed to generate voice preview");
+      console.warn("Primary voice synthesis error, trying SpeechSynthesis fallback:", err);
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        const voices = window.speechSynthesis.getVoices();
+        const langPrefix = voiceoverLanguage.split("-")[0].toLowerCase();
+        const matchedVoice = voices.find((v) =>
+          v.lang.toLowerCase().startsWith(langPrefix) &&
+          (voiceGender === "female" ? /female|woman|girl|swara/i.test(v.name) : /male|man|boy|aarav|madhav/i.test(v.name))
+        ) || voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
+
+        if (matchedVoice) {
+          utterance.voice = matchedVoice;
+          utterance.lang = matchedVoice.lang;
+        } else {
+          utterance.lang = voiceoverLanguage;
+        }
+
+        utterance.onend = () => setIsPreviewingVoice(false);
+        utterance.onerror = () => setIsPreviewingVoice(false);
+        window.speechSynthesis.speak(utterance);
+        toast.success(`Playing native voiceover with browser speech engine (${voiceoverLanguage})`);
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(msg || "Failed to generate voice preview");
+      }
     } finally {
       setIsPreviewingVoice(false);
     }
@@ -523,36 +638,43 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
 
     setIsGeneratingScript(true);
     const langObj = SUPPORTED_LANGUAGES.find((l) => l.id === voiceoverLanguage);
-    toast.info(`Generating promotional voice script with ${textProvider === "nvidia" ? "NVIDIA Nemotron" : "Google Gemini"}...`);
+    toast.info(`Generating detailed promotional voice script (${duration}s) with ${textProvider === "nvidia" ? "NVIDIA Nemotron" : "Google Gemini"}...`);
 
     try {
       let generatedScript = "";
+      const targetWordsDesc = duration === 5 ? "10–12 words" : duration === 10 ? "20–25 words" : duration === 15 ? "35–40 words" : duration === 30 ? "70–75 words" : "140–150 words";
 
       // 1. Direct NVIDIA Nemotron Reasoning if selected
       if (textProvider === "nvidia") {
         try {
           const scriptGuidance = getScriptPromptGuidance(voiceoverLanguage, (duration as VideoDuration) || 15);
           const personaTone = voiceGender === "male"
-            ? "Bold, energetic, confident commercial male voiceover persona"
-            : "Warm, vibrant, engaging commercial female voiceover persona";
+            ? "Bold, energetic, confident commercial male voiceover persona with crisp, punchy articulation"
+            : "Warm, vibrant, engaging commercial female voiceover persona with captivating storytelling flow";
 
           const systemPrompt = `You are an expert commercial video director, multilingual advertising copywriter, and voiceover producer.
-You create high-converting promotional video voiceover scripts for social media commercials and advertisements.
+You create high-converting, professional, detailed promotional video voiceover scripts for commercial advertisements.
 Voice Persona: ${personaTone}.
 CRITICAL RULES:
-- Script MUST be in genuine native ${langObj?.label || "Hindi"} (${langObj?.nativeName || "हिन्दी"}).
-- Return ONLY the exact spoken promotional voiceover script.
-- Do NOT include markdown bolding, scene headers, quotation marks, or stage directions.`;
+- Script MUST be written in genuine native ${langObj?.label || "Hindi"} (${langObj?.nativeName || "हिन्दी"}).
+- STRUCTURE:
+  1. Attention-grabbing headline hook.
+  2. Detailed workflow and core feature breakdown from user instructions (e.g. 1-click scan purchase entry, fast billing, inventory batch/expiry tracking, GST compliance).
+  3. Clear business value and time-saving efficiency.
+  4. Compelling call-to-action (CTA).
+- Incorporate appropriate festive or commercial emojis.
+- Strictly adhere to target duration (${duration} seconds, target: ${targetWordsDesc}).
+- Return ONLY the final spoken script without scene headings, quotation marks, or stage directions.`;
 
-          const userPrompt = `Create a promotional voiceover script for this product/software:
+          const userPrompt = `Create a comprehensive, high-converting promotional commercial voiceover script based on these instructions:
 CUSTOM INSTRUCTIONS:
 "${promptToUse}"
 
 TIMING & CONSTRAINTS:
-- Video Duration: ${duration} seconds
+- Video Duration: ${duration} seconds (${targetWordsDesc})
 ${scriptGuidance}
 
-Generate the final promotional voiceover script now:`;
+Generate the detailed promotional voiceover script now:`;
 
           const res = await generateNvidiaChatCompletion({
             model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
@@ -560,8 +682,8 @@ Generate the final promotional voiceover script now:`;
               { role: "system", content: systemPrompt },
               { role: "user", content: userPrompt },
             ],
-            temperature: 0.7,
-            maxTokens: 1024,
+            temperature: 0.65,
+            maxTokens: 2048,
           });
 
           const text = (res.content || "").trim();
@@ -582,7 +704,7 @@ Generate the final promotional voiceover script now:`;
             supabase.functions.invoke("generate-template", {
               body: {
                 type: "video_template",
-                customPrompt: promptToUse,
+                customPrompt: `${promptToUse}\nTarget duration: ${duration} seconds (${targetWordsDesc}). Detailed promotional voice script with features, emojis, and strong CTA.`,
                 businessType: "Modern Business & Retail",
                 productCategory: promptToUse,
                 textProvider,
@@ -604,7 +726,7 @@ Generate the final promotional voiceover script now:`;
         }
       }
 
-      // 3. High quality domain-aware fallback generator (pharmacy, POS, retail, business)
+      // 3. High quality domain-aware fallback generator (pharmacy, POS, retail, business) with full duration scaling
       if (!generatedScript) {
         const lower = promptToUse.toLowerCase();
         const isPharmacy = lower.includes("pharmacy") || lower.includes("medicine") || lower.includes("chemist");
@@ -612,23 +734,63 @@ Generate the final promotional voiceover script now:`;
 
         if (voiceoverLanguage === "hi") {
           if (isPharmacy) {
-            generatedScript = `नमस्ते दोस्तों! पेश है स्मार्ट फार्मेसी बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। अब सिर्फ 1-क्लिक में परचेस बिल स्कैन करें, एक्सपायरी और बैच नंबर ट्रैक करें, और सुपरफास्ट जीएसटी बिलिंग पाएं। अपनी फार्मेसी को बनाएं 100% डिजिटल। आज ही फ्री डेमो के लिए संपर्क करें!`;
+            if (duration === 5) {
+              generatedScript = `धमाकेदार फार्मेसी बिलिंग! अब 1-क्लिक परचेस एंट्री और एक्सपायरी ट्रैकिंग करें सिर्फ 1 क्लिक में। आज ही फ्री डेमो लें! 🚀`;
+            } else if (duration === 15) {
+              generatedScript = `नमस्ते दोस्तों! पेश है स्मार्ट फार्मेसी बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। सुपरफास्ट बिलिंग, बैच और एक्सपायरी ट्रैकिंग, 1-क्लिक परचेस बिल स्कैनिंग और 100% जीएसटी कंप्लायंस। आज ही फ्री लाइव डेमो बुक करें! ✨`;
+            } else if (duration === 30) {
+              generatedScript = `नमस्ते दोस्तों! क्या आप अपनी फार्मेसी बिलिंग और दवा इन्वेंटरी को लेकर परेशान हैं? पेश है Shiree POS ERP Pharmacy Billing सॉफ्टवेयर! 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, आसानी से मैनेज करें दवाइयों का स्टॉक, बैच नंबर और एक्सपायरी डेट्स। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और पाएं ऑटोमैटिक एंट्री। अपने मेडिकल स्टोर को बनाएं 100% डिजिटल और तेज। आज ही फ्री लाइव डेमो के लिए संपर्क करें! ✨`;
+            } else {
+              generatedScript = `नमस्ते दोस्तों! अपनी फार्मेसी और मेडिकल स्टोर को दें एक नई आधुनिक रफ्तार! पेश है Shiree POS ERP Pharmacy Billing – मेडिकल स्टोर्स के लिए भारत का सबसे भरोसेमंद बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, लेजर बारकोड स्कैनिंग से तुरंत बनाएं पक्के जीएसटी इनवॉइस। मेडिसिन स्टॉक, बैच नंबर और एक्सपायरी डेट को करें रियल-टाइम ट्रैक। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और कागजी बिलों को बनाएं डिजिटल रिकॉर्ड। अपनी फार्मेसी का समय बचाएं, गलतियों को दूर करें और मुनाफा बढ़ाएं। आज ही संपर्क करें और पाएं फ्री लाइव डेमो! ✨`;
+            }
           } else if (isPOS) {
-            generatedScript = `नमस्ते दोस्तों! अपने रिटेल स्टोर को दें नई रफ्तार। पेश है स्मार्ट पीओएस बिलिंग सॉफ्टवेयर! बारकोड स्कैनिंग, रियल-टाइम इन्वेंटरी और 1-क्लिक परचेस एंट्री से बिलिंग करें बेहद आसान। आज ही अपनाएं और फ्री डेमो लें!`;
+            if (duration === 5) {
+              generatedScript = `धमाकेदार रिटेल पीओएस! बारकोड स्कैनिंग और सुपरफास्ट बिलिंग अब 1-क्लिक में। आज ही शुरू करें! 🚀`;
+            } else if (duration === 15) {
+              generatedScript = `नमस्ते दोस्तों! अपने रिटेल स्टोर को दें नई रफ्तार। पेश है स्मार्ट पीओएस बिलिंग सॉफ्टवेयर! बारकोड स्कैनिंग, रियल-टाइम इन्वेंटरी और 1-क्लिक परचेस एंट्री से बिलिंग करें बेहद आसान। आज ही अपनाएं और फ्री डेमो लें! ✨`;
+            } else if (duration === 30) {
+              generatedScript = `नमस्ते दोस्तों! क्या आप अपने रिटेल स्टोर की बिलिंग और स्टॉक से परेशान हैं? पेश है ऑल-इन-वन स्मार्ट पीओएस बिलिंग सॉफ्टवेयर! 🚀 बारकोड स्कैनिंग से करें सुपरफास्ट बिलिंग, ऑटोमैटिक जीएसटी इनवॉइसिंग और रियल-टाइम स्टॉक मैनेजमेंट। 1-क्लिक में परचेस बिल एंट्री करें और अपने स्टोर की बिक्री बढ़ाएं। आज ही फ्री डेमो के लिए संपर्क करें! ✨`;
+            } else {
+              generatedScript = `नमस्ते दोस्तों! अपने रिटेल कारोबार को बनाएं स्मार्ट, आधुनिक और सुपरफास्ट! पेश है ऑल-इन-वन स्मार्ट पीओएस बिलिंग और स्टोर मैनेजमेंट सॉफ्टवेयर। 🚀 लेजर बारकोड स्कैनिंग के साथ काउंटर पर पाएं बिजली जैसी तेज बिलिंग। हर आइटम का स्टॉक, सेल्स रिपोर्ट और जीएसटी इनवॉइसिंग करें अपनी उंगलियों पर। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और इन्वेंटरी अपडेट करें। स्टोर चाहे छोटा हो या बड़ा, यह सॉफ्टवेयर आपके कारोबार को देगा नई ऊंचाई। आज ही कॉल करें और पाएं फ्री लाइव डेमो! ✨`;
+            }
           } else {
-            generatedScript = `धमाकेदार ऑफर! पेश है ${promptToUse.slice(0, 50)}। अपने बिजनेस की बिक्री और रीच बढ़ाएं सुपरफास्ट अंदाज में। आज ही हमसे संपर्क करें!`;
+            if (duration === 5) {
+              generatedScript = `धमाकेदार ऑफर! ${promptToUse.slice(0, 45)} अब सबसे आसान और तेज। आज ही शुरू करें! 🚀`;
+            } else if (duration === 15) {
+              generatedScript = `धमाकेदार ऑफर! पेश है ${promptToUse.slice(0, 50)}। अपने बिजनेस की बिक्री और कस्टमर रीच बढ़ाएं सुपरफास्ट अंदाज में। बेहतरीन क्वालिटी और भरोसेमंद सर्विस। आज ही हमसे संपर्क करें! ✨`;
+            } else if (duration === 30) {
+              generatedScript = `नमस्ते दोस्तों! क्या आप अपने बिजनेस को नई बुलंदी पर ले जाना चाहते हैं? पेश है ${promptToUse.slice(0, 60)}! 🚀 आधुनिक तकनीक, 100% एक्यूरेसी और आसान ऑटोमेशन के साथ अपने रोजमर्रा के काम को बनाएं सुपरफास्ट। अपने ग्राहकों को दें बेहतरीन अनुभव और बढ़ाएं अपनी कमाई। अधिक जानकारी और स्पेशल ऑफर के लिए आज ही संपर्क करें! ✨`;
+            } else {
+              generatedScript = `नमस्ते दोस्तों! अपने बिजनेस को डिजिटल बनाने और सेल्स को कई गुना बढ़ाने का शानदार मौका! पेश है ${promptToUse.slice(0, 70)}। 🚀 आधुनिक फीचर्स, सुपरफास्ट स्पीड और आसान यूजर इंटरफेस के साथ अब हर काम होगा चुटकियों में। आपका समय बचेगा, उत्पादकता बढ़ेगी और बिजनेस पहुंचेगा नए मुकाम पर। तो देर किस बात की? आज ही विजिट करें या नीचे दिए गए नंबर पर तुरंत मैसेज भेजें और पाएं स्पेशल डिस्काउंट ऑफर! ✨`;
+            }
           }
         } else if (voiceoverLanguage === "gu") {
           if (isPharmacy) {
-            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે સ્માર્ટ ફાર્મસી બિલિંગ અને સ્ટોક મેનેજમેન્ટ સોલ્યુશન. માત્ર ૧-ક્લિકમાં પર્ચેઝ બિલ સ્કેન કરો, એક્સપાયરી ડેટ ટ્રેક કરો અને સુપરફાસ્ટ જીએસટી બિલિંગ મેળવો. આજે જ ફ્રી ડેમો માટે સંપર્ક કરો!`;
+            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે સ્માર્ટ ફાર્મસી બિલિંગ અને સ્ટોક મેનેજમેન્ટ સોલ્યુશન. 🚀 માત્ર ૧-ક્લિકમાં પર્ચેઝ બિલ સ્કેન કરો, એક્સપાયરી ડેટ ટ્રેક કરો અને સુપરફાસ્ટ જીએસટી બિલિંગ મેળવો. તમારી ફાર્મસી બનાવો ૧૦૦% ડિજિટલ. આજે જ ફ્રી ડેમો માટે સંપર્ક કરો! ✨`;
           } else {
-            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${promptToUse.slice(0, 50)}. તમારા બિઝનેસ માટે સ્માર્ટ અને સુપરફાસ્ટ સોલ્યુશન. આજે જ ફ્રી ડેમો મેળવો!`;
+            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${promptToUse.slice(0, 60)}. તમારા બિઝનેસ માટે સ્માર્ટ, વિશ્વસનીય અને સુપરફાસ્ટ સોલ્યુશન. ગ્રાહકો વધારો અને સેલ્સ બમણી કરો. આજે જ ફ્રી ડેમો મેળવો! ✨`;
           }
         } else {
           if (isPharmacy) {
-            generatedScript = `Elevate your pharmacy! 🚀 Discover smart Pharmacy Billing & Inventory Management: lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry. Automate your workflow for unmatched accuracy & save bill data effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+            if (duration === 5) {
+              generatedScript = `Elevate your pharmacy! 🚀 Fast billing, expiry tracking & 1-click purchase entry. Get your demo! ✨`;
+            } else if (duration === 15) {
+              generatedScript = `Elevate your pharmacy! 🚀 Discover smart Pharmacy Billing: lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry. Experience innovation today! Contact us for a live demo. ✨`;
+            } else if (duration === 30) {
+              generatedScript = `Elevate your pharmacy! 🚀 Discover Shiree POS ERP Pharmacy Billing: lightning-fast counter billing, precise medicine inventory with automated batch and expiry tracking, 100% GST compliance, and 1-click scan purchase entry. Automate your workflow for unmatched accuracy and save bill data effortlessly. Experience innovation today! Contact us now for a live demo. ✨`;
+            } else {
+              generatedScript = `Elevate your pharmacy and medical store to the next level! 🚀 Introducing Shiree POS ERP Pharmacy Billing – the all-in-one software designed for modern pharmacy retailers. Experience lightning-fast counter billing with laser barcode scanning. Seamlessly track your complete medicine inventory with automated batch numbers and expiry date alerts. Ensure 100% accurate GST invoicing and convert physical bills into digital records with 1-click scan purchase entry. Automate daily operations, eliminate billing errors, and save vital bill data effortlessly. Transform your business efficiency today! Contact us now for a free personalized live demo. ✨`;
+            }
           } else {
-            generatedScript = `Elevate your business! 🚀 Discover ${promptToUse.slice(0, 60)}: lightning-fast workflow, automated data entry, and smart management. Automate your work effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+            if (duration === 5) {
+              generatedScript = `Elevate your business! 🚀 Discover ${promptToUse.slice(0, 40)}. Fast, smart, and automated. Get started today! ✨`;
+            } else if (duration === 15) {
+              generatedScript = `Elevate your business! 🚀 Discover ${promptToUse.slice(0, 50)}: lightning-fast workflow, automated data entry, and smart management. Automate your work effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+            } else if (duration === 30) {
+              generatedScript = `Elevate your business to new heights! 🚀 Discover ${promptToUse.slice(0, 60)}: powerful workflow automation, instant data processing, and seamless management tools designed to scale your efficiency. Save hours of manual effort and delight your customers with exceptional speed. Experience innovation today! Contact us now for a live demo. ✨`;
+            } else {
+              generatedScript = `Transform your business operations and accelerate your growth! 🚀 Introducing ${promptToUse.slice(0, 70)} – the ultimate smart solution engineered for speed, accuracy, and effortless automation. From instant data capture to comprehensive analytics and error-free execution, streamline every aspect of your daily workflow. Save time, maximize profitability, and stay ahead of the competition. Contact our team today to get started with an exclusive live demo! ✨`;
+            }
           }
         }
       }
@@ -637,12 +799,10 @@ Generate the final promotional voiceover script now:`;
       setVoiceAudioBase64(null);
       setVoiceAudioBlob(null);
 
-      // Optionally update video motion prompt if it has generic placeholder
-      if (videoPrompt.startsWith("Cinematic commercial product showcase")) {
-        setVideoPrompt(`Cinematic commercial promotional showcase for ${promptToUse.slice(0, 60)}, high-end studio lighting, 4k ultra-realistic motion`);
-      }
+      // Update video motion prompt with high quality commercial camera description
+      setVideoPrompt(`Cinematic commercial promotional showcase for ${promptToUse.slice(0, 70)}, high-end studio lighting, 4k ultra-realistic motion, aspect ratio ${aspectRatio}`);
 
-      toast.success("Promotional voice script generated! Click 'Preview' to hear the voiceover.");
+      toast.success("Detailed promotional voice script generated! Click 'Preview' to hear the voiceover.");
     } catch (err: unknown) {
       console.error("Generate script error:", err);
       const msg = err instanceof Error ? err.message : String(err);
@@ -976,6 +1136,42 @@ Generate the final promotional voiceover script now:`;
                       Paste Screenshot (Ctrl+V)
                     </Button>
                   </div>
+
+                  {/* Public Image URL Loader */}
+                  <div className="w-full max-w-md pt-2 border-t border-muted-foreground/15 mt-1">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="url"
+                        value={imageUrlInput}
+                        onChange={(e) => setImageUrlInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleLoadImageUrl();
+                          }
+                        }}
+                        placeholder="Or paste public image URL..."
+                        className="flex h-8 w-full rounded-md border border-input bg-background/80 px-3 py-1 text-xs shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleLoadImageUrl}
+                        disabled={isLoadingImageUrl || !imageUrlInput.trim()}
+                        className="h-8 px-3 text-xs shrink-0 font-medium bg-card hover:bg-accent border-border"
+                      >
+                        {isLoadingImageUrl ? (
+                          <>
+                            <Loader2 className="h-3 w-3 animate-spin mr-1" />
+                            Loading...
+                          </>
+                        ) : (
+                          "Load URL"
+                        )}
+                      </Button>
+                    </div>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1299,7 +1495,7 @@ Generate the final promotional voiceover script now:`;
                     </span>
                     <span className="text-[10px] text-muted-foreground">•</span>
                     <span className="text-[10px] text-primary font-medium">
-                      Target: {duration === 5 ? "10–12" : duration === 10 ? "20–25" : "30–40"} words ({duration}s)
+                      Target: {duration === 5 ? "10–12" : duration === 10 ? "20–25" : duration === 15 ? "30–40" : duration === 30 ? "65–75" : "130–150"} words ({duration}s)
                     </span>
                     {voiceoverScript.trim() && (
                       <>
@@ -1518,16 +1714,16 @@ Generate the final promotional voiceover script now:`;
               <div className="grid grid-cols-2 gap-3 pt-2 border-t">
                 <div className="space-y-1">
                   <Label className="text-[11px] text-muted-foreground">Duration</Label>
-                  <div className="grid grid-cols-3 gap-1">
-                    {[5, 10, 15].map((d) => (
+                  <div className="grid grid-cols-4 gap-1">
+                    {[5, 15, 30, 60].map((d) => (
                       <button
                         key={d}
                         type="button"
                         onClick={() => setDuration(d)}
-                        className={`py-1 text-xs rounded border text-center font-medium ${
+                        className={`py-1 text-xs rounded border text-center font-medium transition-colors ${
                           duration === d
-                            ? "bg-primary text-primary-foreground border-primary"
-                            : "border-border text-muted-foreground bg-card"
+                            ? "bg-primary text-primary-foreground border-primary font-semibold shadow-xs"
+                            : "border-border text-muted-foreground bg-card hover:border-primary/40"
                         }`}
                       >
                         {d}s

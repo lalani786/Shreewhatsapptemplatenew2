@@ -182,6 +182,7 @@ export async function synthesizeVoiceAudio(
         voiceId,
         language,
         voiceGender,
+        action: elevenLabsKey ? undefined : "free_tts",
         apiKey: elevenLabsKey || undefined,
       },
     });
@@ -192,6 +193,8 @@ export async function synthesizeVoiceAudio(
         provider: langCode === "gu" || langCode === "ur" ? "native-google" : (elevenLabsKey ? "elevenlabs" : "native-google"),
         notice: res.data.voiceNotice,
       };
+    } else if (res.data?.error) {
+      console.warn("generate-video-audio returned notice:", res.data.error);
     }
   } catch (edgeErr) {
     console.warn("Supabase edge function generate-video-audio error:", edgeErr);
