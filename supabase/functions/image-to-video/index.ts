@@ -77,14 +77,17 @@ async function generateWithRunway(options: {
   const runwayRatio = aspectRatio === "9:16" ? "768:1280" : aspectRatio === "1:1" ? "1024:1024" : "1280:768";
   const runwayDuration = durationSeconds >= 10 ? 10 : 5;
 
+  const isImageToVideo = Boolean(imageUrl && (imageUrl.startsWith("https://") || imageUrl.startsWith("http://")));
+  const endpointPath = isImageToVideo ? "/v1/image_to_video" : "/v1/text_to_video";
+
   const requestBody: Record<string, any> = {
     promptText,
-    model: "gen3a_turbo",
+    model: isImageToVideo ? "gen4_turbo" : "gen4.5",
     duration: runwayDuration,
     ratio: runwayRatio,
   };
 
-  if (imageUrl && (imageUrl.startsWith("https://") || imageUrl.startsWith("http://"))) {
+  if (isImageToVideo) {
     requestBody.promptImage = imageUrl;
   }
 
@@ -95,7 +98,7 @@ async function generateWithRunway(options: {
 
   for (const base of candidateBases) {
     try {
-      const attempt = await fetch(`${base}/v1/image_to_video`, {
+      const attempt = await fetch(`${base}${endpointPath}`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${cleanKey}`,
@@ -562,7 +565,7 @@ serve(async (req) => {
             success: true,
             videoUrl: result.videoUrl,
             provider: "runway",
-            model: "gen3a_turbo",
+            model: "gen4_turbo",
             duration: result.duration,
             taskId: result.taskId,
             motionStyle,

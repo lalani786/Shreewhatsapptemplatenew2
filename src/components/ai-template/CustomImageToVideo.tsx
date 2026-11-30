@@ -1810,7 +1810,7 @@ Generate the detailed promotional voiceover script now:`;
                   <SelectContent>
                     <SelectItem value="auto">Automatic (Smart Fallback)</SelectItem>
                     <SelectItem value="high_speed_mp4">Built-in High-Speed MP4 Engine (Instant • 1080p)</SelectItem>
-                    <SelectItem value="runway">Runway Gen-3 (AI Video • Cloud)</SelectItem>
+                    <SelectItem value="runway">Runway Gen-4 (AI Video • Cloud)</SelectItem>
                     <SelectItem value="veo">Google Veo (Requires Vertex AI Paid Quota)</SelectItem>
                     <SelectItem value="leonardo">Leonardo AI Video (Motion)</SelectItem>
                     <SelectItem value="nvidia">NVIDIA NIM Cosmos (Self-Hosted GPU Container)</SelectItem>

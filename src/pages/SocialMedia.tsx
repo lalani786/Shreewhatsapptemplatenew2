@@ -1719,7 +1719,7 @@ export default function SocialMedia() {
         }
         if (px.credit) toast.info(`Video by ${px.credit} on Pexels`);
       } else if (imageProvider === "runway") {
-        toast.info("Generating AI Video with Runway Gen-3 (Direct MP4)...");
+        toast.info("Generating AI Video with Runway Gen-4 (Direct MP4)...");
         const { data: { user } } = await supabase.auth.getUser();
         if (!user) throw new Error("Please log in to use Runway AI Video");
         const { data: cred } = await supabase
@@ -1733,7 +1733,7 @@ export default function SocialMedia() {
           toast.warning("Runway API key not configured. Generating high-definition animated promo video...");
         } else {
           const cleanRunwayKey = runwayKey.replace(/^Bearer\s+/i, "").trim();
-          toast.info("Requesting Runway Gen-3 MP4 generation...");
+          toast.info("Requesting Runway Gen-4 MP4 generation...");
           const candidateBases = import.meta.env.DEV
             ? ["/api/runway-dev", "/api/runway"]
             : ["https://api.dev.runwayml.com", "https://api.runwayml.com"];
@@ -1744,7 +1744,7 @@ export default function SocialMedia() {
 
             for (const base of candidateBases) {
               try {
-                const attempt = await fetch(`${base}/v1/image_to_video`, {
+                const attempt = await fetch(`${base}/v1/text_to_video`, {
                   method: "POST",
                   headers: {
                     Authorization: `Bearer ${cleanRunwayKey}`,
@@ -1753,7 +1753,7 @@ export default function SocialMedia() {
                   },
                   body: JSON.stringify({
                     promptText: imagePrompt.trim(),
-                    model: "gen3a_turbo",
+                    model: "gen4.5",
                     duration: 5,
                     ratio: "1280:768",
                   }),

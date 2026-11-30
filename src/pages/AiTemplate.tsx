@@ -123,7 +123,7 @@ interface ImageProviderOption {
 
 const imageProviders: ImageProviderOption[] = [
   { id: "auto", label: "Automatic (Fallback)", keyName: "", description: "Tries Runway → Veo → Pexels → NVIDIA → Pollinations" },
-  { id: "runway", label: "Runway Gen-3 (AI Video)", keyName: "runway_api_key", description: "Real AI Image-to-Video & 360° motion" },
+  { id: "runway", label: "Runway Gen-4 (AI Video)", keyName: "runway_api_key", description: "Real AI Image-to-Video & 360° motion" },
   { id: "veo", label: "Google Veo 3.1 / 2 (Cinematic Video)", keyName: "gemini_api_key", description: "Google Flow quality video generation" },
   { id: "pexels", label: "Pexels Stock Video", keyName: "pexels_api_key", description: "Commercial HD/4K Video Clips" },
   { id: "pollinations", label: "Pollinations.ai", keyName: "pollinations_api_key", description: "High-quality image catalog (Flux/Turbo)" },
@@ -1246,18 +1246,21 @@ export default function AiTemplate() {
       if (runwayKey) {
         try {
           const cleanRunwayKey = runwayKey.replace(/^Bearer\s+/i, "").trim();
-          toast.info("Connecting directly to Runway Gen-3 AI engine...");
+          toast.info("Connecting directly to Runway Gen-4 AI engine...");
 
           const runwayRatio = aspectRatio === "9:16" ? "768:1280" : "1280:768";
           const runwayDuration = durationSeconds >= 10 ? 10 : 5;
 
+          const isImageToVideo = Boolean(accessibleImage && (accessibleImage.startsWith("https://") || accessibleImage.startsWith("http://")));
+          const endpointPath = isImageToVideo ? "/v1/image_to_video" : "/v1/text_to_video";
+
           const requestBody: Record<string, any> = {
             promptText: motionPrompt,
-            model: "gen3a_turbo",
+            model: isImageToVideo ? "gen4_turbo" : "gen4.5",
             duration: runwayDuration,
             ratio: runwayRatio,
           };
-          if (accessibleImage && (accessibleImage.startsWith("https://") || accessibleImage.startsWith("http://"))) {
+          if (isImageToVideo) {
             requestBody.promptImage = accessibleImage;
           }
 
@@ -1270,7 +1273,7 @@ export default function AiTemplate() {
 
           for (const base of candidateBases) {
             try {
-              const attempt = await fetch(`${base}/v1/image_to_video`, {
+              const attempt = await fetch(`${base}${endpointPath}`, {
                 method: "POST",
                 headers: {
                   Authorization: `Bearer ${cleanRunwayKey}`,
