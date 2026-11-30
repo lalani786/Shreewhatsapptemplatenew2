@@ -27,6 +27,12 @@ import {
   ZoomOut,
   Clipboard,
   Crop,
+  Globe,
+  Volume2,
+  Copy,
+  Loader2,
+  Clock,
+  Mic,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -54,6 +60,25 @@ import {
   type VideoGenerationRecord,
 } from "@/lib/videoGenerations";
 import DirectSocialPostDialog from "@/components/social/DirectSocialPostDialog";
+import {
+  SUPPORTED_LANGUAGES,
+  getVoicesForLanguage,
+  isRtlLanguage,
+  getScriptPromptGuidance,
+  VIDEO_DURATIONS,
+} from "@/types/ai.types";
+import { synthesizeVoiceAudio, validateScriptForLanguage } from "@/lib/voiceSynthesis";
+import { generateNvidiaChatCompletion } from "@/lib/nvidiaAccess";
+
+function base64ToBlob(base64: string, mimeType = "audio/mpeg"): Blob {
+  const byteChars = atob(base64);
+  const byteNumbers = new Array(byteChars.length);
+  for (let i = 0; i < byteChars.length; i++) {
+    byteNumbers[i] = byteChars.charCodeAt(i);
+  }
+  const byteArray = new Uint8Array(byteNumbers);
+  return new Blob([byteArray], { type: mimeType });
+}
 
 interface CustomImageToVideoProps {
   onBackToTemplates?: () => void;
@@ -125,6 +150,23 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
   const [generationStatusText, setGenerationStatusText] = useState("");
   const [generatedVideoUrl, setGeneratedVideoUrl] = useState<string | null>(null);
   const [generatedVideoBlob, setGeneratedVideoBlob] = useState<Blob | null>(null);
+
+  // Text AI Provider & Custom Instructions (identical to Poster & AiTemplate flow)
+  const [textProvider, setTextProvider] = useState<"gemini" | "nvidia">("gemini");
+  const [customInstructions, setCustomInstructions] = useState<string>("");
+
+  // Multilingual Voiceover & Script state
+  const [enableVoiceover, setEnableVoiceover] = useState<boolean>(true);
+  const [voiceoverLanguage, setVoiceoverLanguage] = useState<string>("hi");
+  const [voiceGender, setVoiceGender] = useState<"female" | "male">("female");
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>("hi-female-swara");
+  const [voiceoverScript, setVoiceoverScript] = useState<string>("");
+  const [isGeneratingScript, setIsGeneratingScript] = useState<boolean>(false);
+  const [isPreviewingVoice, setIsPreviewingVoice] = useState<boolean>(false);
+  const [isDownloadingVoice, setIsDownloadingVoice] = useState<boolean>(false);
+  const [voiceAudioBase64, setVoiceAudioBase64] = useState<string | null>(null);
+  const [voiceAudioBlob, setVoiceAudioBlob] = useState<Blob | null>(null);
+  const voicePreviewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Social share dialog
   const [isSocialPostOpen, setIsSocialPostOpen] = useState(false);
@@ -343,6 +385,274 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
   };
 
   // ---------------------------------------------------------------------------
+  // Voiceover & Promotional Script Handlers
+  // ---------------------------------------------------------------------------
+  const handleLanguageChange = (newLangId: string) => {
+    setVoiceoverLanguage(newLangId);
+    if (voicePreviewAudioRef.current) {
+      voicePreviewAudioRef.current.pause();
+      voicePreviewAudioRef.current = null;
+    }
+    setVoiceAudioBase64(null);
+    setVoiceAudioBlob(null);
+    const voices = getVoicesForLanguage(newLangId, voiceGender);
+    if (voices.length > 0) {
+      setSelectedVoiceId(voices[0].id);
+    }
+    const langObj = SUPPORTED_LANGUAGES.find((l) => l.id === newLangId);
+    toast.info(`Voiceover language set to ${langObj?.label || newLangId}`);
+  };
+
+  const handleGenderChange = (gender: "female" | "male") => {
+    setVoiceGender(gender);
+    if (voicePreviewAudioRef.current) {
+      voicePreviewAudioRef.current.pause();
+      voicePreviewAudioRef.current = null;
+    }
+    setVoiceAudioBase64(null);
+    setVoiceAudioBlob(null);
+    const voices = getVoicesForLanguage(voiceoverLanguage, gender);
+    if (voices.length > 0) {
+      setSelectedVoiceId(voices[0].id);
+    }
+  };
+
+  const handlePreviewVoiceover = async () => {
+    const text = voiceoverScript.trim();
+    if (!text) {
+      toast.error("Please enter or generate a voiceover script first");
+      return;
+    }
+
+    if (voicePreviewAudioRef.current) {
+      voicePreviewAudioRef.current.pause();
+      voicePreviewAudioRef.current = null;
+    }
+
+    setIsPreviewingVoice(true);
+    try {
+      const langObj = SUPPORTED_LANGUAGES.find((l) => l.id === voiceoverLanguage);
+      const scriptCheck = validateScriptForLanguage(text, voiceoverLanguage);
+      if (!scriptCheck.isValid && scriptCheck.warning) {
+        toast.info(scriptCheck.warning);
+      }
+
+      toast.info(`Synthesizing voiceover (${langObj?.nativeName || voiceoverLanguage})...`);
+
+      const userElevenLabsKey = localStorage.getItem("elevenlabs_api_key") || undefined;
+      const synthResult = await synthesizeVoiceAudio({
+        text,
+        language: voiceoverLanguage,
+        voiceGender,
+        voiceId: selectedVoiceId,
+        elevenLabsKey: userElevenLabsKey,
+      });
+
+      if (synthResult.audioBase64) {
+        setVoiceAudioBase64(synthResult.audioBase64);
+        const blob = base64ToBlob(synthResult.audioBase64);
+        setVoiceAudioBlob(blob);
+
+        const audio = new Audio(`data:audio/mpeg;base64,${synthResult.audioBase64}`);
+        voicePreviewAudioRef.current = audio;
+        audio.onended = () => setIsPreviewingVoice(false);
+        audio.onerror = () => {
+          setIsPreviewingVoice(false);
+          toast.error("Audio playback error");
+        };
+        await audio.play();
+        toast.success(`Playing native ${langObj?.nativeName || "voice"} preview`);
+      } else {
+        throw new Error("Unable to synthesize audio. Check network connection or API Setup.");
+      }
+    } catch (err: unknown) {
+      console.error("Voice preview error:", err);
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(msg || "Failed to generate voice preview");
+    } finally {
+      setIsPreviewingVoice(false);
+    }
+  };
+
+  const handleDownloadVoice = async () => {
+    const text = voiceoverScript.trim();
+    if (!text) {
+      toast.error("Please generate or enter a voiceover script first");
+      return;
+    }
+    setIsDownloadingVoice(true);
+    try {
+      let b64 = voiceAudioBase64;
+      if (!b64) {
+        const userElevenLabsKey = localStorage.getItem("elevenlabs_api_key") || undefined;
+        const res = await synthesizeVoiceAudio({
+          text,
+          language: voiceoverLanguage,
+          voiceGender,
+          voiceId: selectedVoiceId,
+          elevenLabsKey: userElevenLabsKey,
+        });
+        b64 = res.audioBase64;
+        setVoiceAudioBase64(b64);
+        setVoiceAudioBlob(base64ToBlob(b64));
+      }
+      const blob = base64ToBlob(b64);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `voiceover_${voiceoverLanguage}_${Date.now()}.mp3`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success("Voiceover MP3 downloaded!");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(msg || "Failed to download voiceover");
+    } finally {
+      setIsDownloadingVoice(false);
+    }
+  };
+
+  const handleGenerateVoiceScript = async () => {
+    const promptToUse = (customInstructions || videoPrompt || "").trim();
+    if (!promptToUse) {
+      toast.error("Please enter Custom Instructions or Video Prompt first.");
+      return;
+    }
+
+    setIsGeneratingScript(true);
+    const langObj = SUPPORTED_LANGUAGES.find((l) => l.id === voiceoverLanguage);
+    toast.info(`Generating promotional voice script with ${textProvider === "nvidia" ? "NVIDIA Nemotron" : "Google Gemini"}...`);
+
+    try {
+      let generatedScript = "";
+
+      // 1. Direct NVIDIA Nemotron Reasoning if selected
+      if (textProvider === "nvidia") {
+        try {
+          const scriptGuidance = getScriptPromptGuidance(voiceoverLanguage, (duration as VideoDuration) || 15);
+          const personaTone = voiceGender === "male"
+            ? "Bold, energetic, confident commercial male voiceover persona"
+            : "Warm, vibrant, engaging commercial female voiceover persona";
+
+          const systemPrompt = `You are an expert commercial video director, multilingual advertising copywriter, and voiceover producer.
+You create high-converting promotional video voiceover scripts for social media commercials and advertisements.
+Voice Persona: ${personaTone}.
+CRITICAL RULES:
+- Script MUST be in genuine native ${langObj?.label || "Hindi"} (${langObj?.nativeName || "हिन्दी"}).
+- Return ONLY the exact spoken promotional voiceover script.
+- Do NOT include markdown bolding, scene headers, quotation marks, or stage directions.`;
+
+          const userPrompt = `Create a promotional voiceover script for this product/software:
+CUSTOM INSTRUCTIONS:
+"${promptToUse}"
+
+TIMING & CONSTRAINTS:
+- Video Duration: ${duration} seconds
+${scriptGuidance}
+
+Generate the final promotional voiceover script now:`;
+
+          const res = await generateNvidiaChatCompletion({
+            model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userPrompt },
+            ],
+            temperature: 0.7,
+            maxTokens: 1024,
+          });
+
+          const text = (res.content || "").trim();
+          const templateMatch = text.match(/TEMPLATE:\s*([\s\S]*?)(?=IMAGE_PROMPT:|$)/i);
+          generatedScript = templateMatch ? templateMatch[1].trim() : text;
+        } catch (nvidiaErr) {
+          console.warn("NVIDIA Nemotron reasoning fallback notice:", nvidiaErr);
+        }
+      }
+
+      // 2. Google Gemini / Supabase Edge Function
+      if (!generatedScript) {
+        try {
+          const timeoutPromise = new Promise<{ data: null }>((resolve) =>
+            setTimeout(() => resolve({ data: null }), 30000)
+          );
+          const response = await Promise.race([
+            supabase.functions.invoke("generate-template", {
+              body: {
+                type: "video_template",
+                customPrompt: promptToUse,
+                businessType: "Modern Business & Retail",
+                productCategory: promptToUse,
+                textProvider,
+                voiceoverLanguage,
+                voiceGender,
+                videoDuration: duration,
+                videoAspectRatio: aspectRatio,
+                selectedVoiceId,
+              },
+            }),
+            timeoutPromise,
+          ]);
+
+          if (response?.data?.template) {
+            generatedScript = response.data.template.trim();
+          }
+        } catch (edgeErr) {
+          console.warn("Edge function script generation notice:", edgeErr);
+        }
+      }
+
+      // 3. High quality domain-aware fallback generator (pharmacy, POS, retail, business)
+      if (!generatedScript) {
+        const lower = promptToUse.toLowerCase();
+        const isPharmacy = lower.includes("pharmacy") || lower.includes("medicine") || lower.includes("chemist");
+        const isPOS = lower.includes("pos") || lower.includes("billing") || lower.includes("retail") || lower.includes("scan");
+
+        if (voiceoverLanguage === "hi") {
+          if (isPharmacy) {
+            generatedScript = `नमस्ते दोस्तों! पेश है स्मार्ट फार्मेसी बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। अब सिर्फ 1-क्लिक में परचेस बिल स्कैन करें, एक्सपायरी और बैच नंबर ट्रैक करें, और सुपरफास्ट जीएसटी बिलिंग पाएं। अपनी फार्मेसी को बनाएं 100% डिजिटल। आज ही फ्री डेमो के लिए संपर्क करें!`;
+          } else if (isPOS) {
+            generatedScript = `नमस्ते दोस्तों! अपने रिटेल स्टोर को दें नई रफ्तार। पेश है स्मार्ट पीओएस बिलिंग सॉफ्टवेयर! बारकोड स्कैनिंग, रियल-टाइम इन्वेंटरी और 1-क्लिक परचेस एंट्री से बिलिंग करें बेहद आसान। आज ही अपनाएं और फ्री डेमो लें!`;
+          } else {
+            generatedScript = `धमाकेदार ऑफर! पेश है ${promptToUse.slice(0, 50)}। अपने बिजनेस की बिक्री और रीच बढ़ाएं सुपरफास्ट अंदाज में। आज ही हमसे संपर्क करें!`;
+          }
+        } else if (voiceoverLanguage === "gu") {
+          if (isPharmacy) {
+            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે સ્માર્ટ ફાર્મસી બિલિંગ અને સ્ટોક મેનેજમેન્ટ સોલ્યુશન. માત્ર ૧-ક્લિકમાં પર્ચેઝ બિલ સ્કેન કરો, એક્સપાયરી ડેટ ટ્રેક કરો અને સુપરફાસ્ટ જીએસટી બિલિંગ મેળવો. આજે જ ફ્રી ડેમો માટે સંપર્ક કરો!`;
+          } else {
+            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${promptToUse.slice(0, 50)}. તમારા બિઝનેસ માટે સ્માર્ટ અને સુપરફાસ્ટ સોલ્યુશન. આજે જ ફ્રી ડેમો મેળવો!`;
+          }
+        } else {
+          if (isPharmacy) {
+            generatedScript = `Elevate your pharmacy! 🚀 Discover smart Pharmacy Billing & Inventory Management: lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry. Automate your workflow for unmatched accuracy & save bill data effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+          } else {
+            generatedScript = `Elevate your business! 🚀 Discover ${promptToUse.slice(0, 60)}: lightning-fast workflow, automated data entry, and smart management. Automate your work effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
+          }
+        }
+      }
+
+      setVoiceoverScript(generatedScript);
+      setVoiceAudioBase64(null);
+      setVoiceAudioBlob(null);
+
+      // Optionally update video motion prompt if it has generic placeholder
+      if (videoPrompt.startsWith("Cinematic commercial product showcase")) {
+        setVideoPrompt(`Cinematic commercial promotional showcase for ${promptToUse.slice(0, 60)}, high-end studio lighting, 4k ultra-realistic motion`);
+      }
+
+      toast.success("Promotional voice script generated! Click 'Preview' to hear the voiceover.");
+    } catch (err: unknown) {
+      console.error("Generate script error:", err);
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(msg || "Failed to generate promotional voice script");
+    } finally {
+      setIsGeneratingScript(false);
+    }
+  };
+
+  // ---------------------------------------------------------------------------
   // Video Generation Handler
   // ---------------------------------------------------------------------------
   const handleGenerateVideo = async () => {
@@ -360,6 +670,29 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
       let finalBlob: Blob | null = null;
       let usedProvider = selectedProvider;
       let usedModel = "Built-in High-Speed MP4";
+
+      // Prepare voiceover audio blob if script exists
+      let audioBlobToAttach: Blob | undefined = voiceAudioBlob || undefined;
+      if (enableVoiceover && voiceoverScript.trim() && !audioBlobToAttach) {
+        try {
+          setGenerationStatusText("Synthesizing voiceover audio track...");
+          const userElevenLabsKey = localStorage.getItem("elevenlabs_api_key") || undefined;
+          const synthResult = await synthesizeVoiceAudio({
+            text: voiceoverScript.trim(),
+            language: voiceoverLanguage,
+            voiceGender,
+            voiceId: selectedVoiceId,
+            elevenLabsKey: userElevenLabsKey,
+          });
+          if (synthResult.audioBase64) {
+            setVoiceAudioBase64(synthResult.audioBase64);
+            audioBlobToAttach = base64ToBlob(synthResult.audioBase64);
+            setVoiceAudioBlob(audioBlobToAttach);
+          }
+        } catch (audioErr) {
+          console.warn("Auto voiceover synthesis note:", audioErr);
+        }
+      }
 
       // 1. Compose the exact target framing in full quality (1080p / selected resolution)
       setGenerationStatusText("Pre-rendering full aspect-ratio frame...");
@@ -468,6 +801,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
           motionStyle,
           cameraMovement,
           framingMode,
+          audioBlob: audioBlobToAttach,
           onProgress: (pct, text) => {
             setGenerationProgress(pct);
             setGenerationStatusText(text);
@@ -801,6 +1135,280 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
                   <Progress value={uploadProgress} className="h-1.5" />
                 </div>
               )}
+            </CardContent>
+          </Card>
+
+          {/* Text AI Provider & Custom Instructions (identical to Poster flow) */}
+          <Card className="border shadow-sm">
+            <CardHeader className="pb-3">
+              <CardTitle className="text-sm font-semibold flex items-center gap-1.5">
+                <Sparkles className="h-4 w-4 text-primary" />
+                Text AI Provider & Custom Instructions
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-2">
+                <Label>Text AI Provider</Label>
+                <Select value={textProvider} onValueChange={(v) => setTextProvider(v as "gemini" | "nvidia")}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="gemini">
+                      Google Gemini {availableKeys.gemini_api_key && <Badge variant="outline" className="ml-1 text-xs">Active</Badge>}
+                    </SelectItem>
+                    <SelectItem value="nvidia">
+                      NVIDIA Nemotron Reasoning {availableKeys.nvidia_api_key && <Badge variant="outline" className="ml-1 text-xs">Active</Badge>}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="custom-instructions">Custom Instructions (Optional)</Label>
+                <Textarea
+                  id="custom-instructions"
+                  value={customInstructions}
+                  onChange={(e) => setCustomInstructions(e.target.value)}
+                  placeholder="Add any specific requirements or tone preferences..."
+                  rows={3}
+                />
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Add a Voiceover & Script (Optional) */}
+          <Card className="border shadow-sm">
+            <CardHeader className="pb-3">
+              <div className="flex items-center justify-between">
+                <CardTitle className="text-sm font-semibold flex items-center gap-1.5">
+                  <Mic className="h-4 w-4 text-primary" />
+                  Add a Voiceover & Script (Optional)
+                </CardTitle>
+                <Badge variant="outline" className="text-[10px]">
+                  Multilingual AI Voice
+                </Badge>
+              </div>
+              <CardDescription className="text-xs">
+                Select your target language, persona, and generate a high-converting promotional voice script.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {/* Language, Gender, Persona Controls */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-medium flex items-center gap-1">
+                    <Globe className="h-3.5 w-3.5 text-primary" /> Voiceover Language
+                  </Label>
+                  {isRtlLanguage(voiceoverLanguage) && (
+                    <Badge variant="outline" className="text-[10px] text-amber-600 dark:text-amber-400">
+                      RTL Text Direction
+                    </Badge>
+                  )}
+                </div>
+                <Select value={voiceoverLanguage} onValueChange={handleLanguageChange}>
+                  <SelectTrigger className="h-8 text-xs bg-background">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <SelectItem key={lang.id} value={lang.id} className="text-xs">
+                        {lang.flagEmoji} {lang.label} ({lang.nativeName})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div className="space-y-1">
+                    <Label className="text-[10px] text-muted-foreground">Voice Gender</Label>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleGenderChange("female")}
+                        className={`rounded border py-1 text-xs font-medium transition-colors ${
+                          voiceGender === "female"
+                            ? "border-primary bg-primary/15 text-primary font-semibold"
+                            : "border-border text-muted-foreground bg-card"
+                        }`}
+                      >
+                        Female
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleGenderChange("male")}
+                        className={`rounded border py-1 text-xs font-medium transition-colors ${
+                          voiceGender === "male"
+                            ? "border-primary bg-primary/15 text-primary font-semibold"
+                            : "border-border text-muted-foreground bg-card"
+                        }`}
+                      >
+                        Male
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-[10px] text-muted-foreground">Voice Persona</Label>
+                    <Select value={selectedVoiceId} onValueChange={setSelectedVoiceId}>
+                      <SelectTrigger className="h-7 text-xs bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {getVoicesForLanguage(voiceoverLanguage, voiceGender).map((v) => (
+                          <SelectItem key={v.id} value={v.id} className="text-xs">
+                            {v.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Generate Voice Script Button */}
+              <Button
+                type="button"
+                onClick={handleGenerateVoiceScript}
+                disabled={isGeneratingScript}
+                className="w-full font-medium text-xs h-9 gap-1.5 shadow-sm"
+              >
+                {isGeneratingScript ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Generating Promotional Voice Script...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    Generate Promotional Voice Script
+                  </>
+                )}
+              </Button>
+
+              {/* Voice Script Textarea & Action Bar */}
+              <div className="space-y-2 pt-1 border-t">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <Label className="text-xs font-medium flex items-center gap-1">
+                    <FileCheck className="h-3.5 w-3.5 text-primary" />
+                    Promotional Voice Script ({SUPPORTED_LANGUAGES.find((l) => l.id === voiceoverLanguage)?.nativeName || voiceoverLanguage})
+                  </Label>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10px] text-muted-foreground font-mono">
+                      {voiceoverScript.trim().split(/\s+/).filter(Boolean).length} words
+                    </span>
+                    <span className="text-[10px] text-muted-foreground">•</span>
+                    <span className="text-[10px] text-primary font-medium">
+                      Target: {duration === 5 ? "10–12" : duration === 10 ? "20–25" : "30–40"} words ({duration}s)
+                    </span>
+                    {voiceoverScript.trim() && (
+                      <>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-1.5 text-[10px] gap-1"
+                          onClick={handlePreviewVoiceover}
+                          disabled={isPreviewingVoice}
+                          title="Preview voiceover audio"
+                        >
+                          {isPreviewingVoice ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Volume2 className="h-3 w-3 text-primary" />
+                          )}
+                          <span>Preview</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-6 px-1.5 text-[10px] gap-1 border-primary/40 text-primary hover:bg-primary/10"
+                          onClick={handleDownloadVoice}
+                          disabled={isDownloadingVoice}
+                          title="Download voiceover (.mp3)"
+                        >
+                          {isDownloadingVoice ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Download className="h-3 w-3" />
+                          )}
+                          <span>Voice .mp3</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 w-6 p-0"
+                          onClick={() => {
+                            navigator.clipboard.writeText(voiceoverScript);
+                            toast.success("Voice script copied to clipboard!");
+                          }}
+                          title="Copy script"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <Textarea
+                  value={voiceoverScript}
+                  onChange={(e) => {
+                    setVoiceoverScript(e.target.value);
+                    setVoiceAudioBase64(null);
+                    setVoiceAudioBlob(null);
+                  }}
+                  dir={isRtlLanguage(voiceoverLanguage) ? "rtl" : "ltr"}
+                  rows={4}
+                  placeholder="Click 'Generate Promotional Voice Script' or type your custom voiceover script here..."
+                  className={`text-xs ${
+                    isRtlLanguage(voiceoverLanguage) ? "text-right font-sans text-sm" : "font-sans"
+                  }`}
+                />
+
+                {/* Voice Audio Ready Indicator */}
+                {voiceAudioBase64 && (
+                  <div className="flex items-center justify-between gap-2 rounded-md bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1.5 text-xs text-emerald-800 dark:text-emerald-300">
+                    <div className="flex items-center gap-1.5">
+                      <Volume2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span className="font-medium text-[11px]">
+                        Voice audio ready ({SUPPORTED_LANGUAGES.find((l) => l.id === voiceoverLanguage)?.nativeName}) — will be embedded into final video
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[10px]"
+                        onClick={() => {
+                          try {
+                            if (voicePreviewAudioRef.current) voicePreviewAudioRef.current.pause();
+                            const audio = new Audio(`data:audio/mpeg;base64,${voiceAudioBase64}`);
+                            voicePreviewAudioRef.current = audio;
+                            audio.play();
+                          } catch (e) {
+                            console.error(e);
+                          }
+                        }}
+                      >
+                        Play
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[10px]"
+                        onClick={handleDownloadVoice}
+                      >
+                        Save .mp3
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </CardContent>
           </Card>
 
