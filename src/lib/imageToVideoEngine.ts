@@ -27,16 +27,19 @@ export type CameraMovement =
   | "Tracking Shot"
   | "Static Camera";
 
+export type BackgroundMusicStyle = "soft_corporate" | "upbeat_promo" | "none";
+
 export interface ImageToVideoOptions {
   imageUrl: string;
   prompt?: string;
-  durationSeconds?: number; // 5, 10, 15
+  durationSeconds?: number; // 5, 15, 30, 60 (or auto-calculated)
   aspectRatio?: "9:16" | "16:9" | "1:1";
   resolution?: "720p" | "1080p";
   motionStyle?: MotionStyle;
   cameraMovement?: CameraMovement;
   framingMode?: FramingMode;
-  audioBlob?: Blob; // optional voiceover or background audio
+  audioBlob?: Blob; // optional voiceover audio
+  backgroundMusic?: BackgroundMusicStyle;
   onProgress?: (percent: number, statusText: string) => void;
 }
 
@@ -69,6 +72,12 @@ function easeInOutSine(t: number): number {
   return -(Math.cos(Math.PI * t) - 1) / 2;
 }
 
+interface FrameVoiceTiming {
+  voiceStartProgress: number;
+  voiceEndProgress: number;
+  hasVoice: boolean;
+}
+
 function drawMotionFrame(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
@@ -80,9 +89,28 @@ function drawMotionFrame(
   progress: number,
   motionStyle: MotionStyle,
   cameraMovement: CameraMovement,
-  framingMode: FramingMode = "contain_blur"
+  framingMode: FramingMode = "contain_blur",
+  voiceTiming: FrameVoiceTiming = { voiceStartProgress: 0, voiceEndProgress: 1, hasVoice: false }
 ) {
-  const smoothProgress = easeInOutCubic(progress);
+  // Synchronize primary motion progression with voiceover active phase and smooth outro settle
+  const { voiceStartProgress, voiceEndProgress, hasVoice } = voiceTiming;
+  let motionProgress = progress;
+  if (hasVoice && voiceEndProgress > voiceStartProgress) {
+    if (progress <= voiceStartProgress) {
+      motionProgress = (progress / Math.max(0.001, voiceStartProgress)) * 0.04;
+    } else if (progress <= voiceEndProgress) {
+      const voiceRel = (progress - voiceStartProgress) / (voiceEndProgress - voiceStartProgress);
+      motionProgress = 0.04 + voiceRel * 0.88;
+    } else {
+      const outroRel = (progress - voiceEndProgress) / Math.max(0.001, 1 - voiceEndProgress);
+      motionProgress = 0.92 + outroRel * 0.08;
+    }
+  }
+  const smoothProgress = easeInOutCubic(motionProgress);
+  const voiceAccentPulse =
+    hasVoice && progress >= voiceStartProgress && progress <= voiceEndProgress
+      ? Math.sin(((progress - voiceStartProgress) / Math.max(0.001, voiceEndProgress - voiceStartProgress)) * Math.PI * 2)
+      : 0;
 
   // Compute Camera Movement transformation (bounded to prevent cutting off screenshot content)
   let scale = 1.0;
@@ -212,15 +240,30 @@ function drawMotionFrame(
   }
   ctx.restore();
 
-  // 3. Motion Style Ambient Lighting Sweeps (Subtle studio highlight)
-  if (motionStyle === "Product Showcase" || motionStyle === "Professional Advertisement") {
+  // 3. Motion Style Ambient Lighting Sweeps (Synced with voiceover beats / transitions)
+  if (motionStyle === "Product Showcase" || motionStyle === "Professional Advertisement" || motionStyle === "Cinematic") {
     ctx.save();
-    const sweepX = width * (progress * 1.5 - 0.25);
+    const sweepPos = motionStyle === "Cinematic" ? (progress * 1.3 - 0.15) : (progress * 1.5 - 0.25);
+    const sweepX = width * sweepPos;
     const grad = ctx.createLinearGradient(sweepX - 140, 0, sweepX + 140, height);
+    const sweepAlpha = (motionStyle === "Cinematic" ? 0.045 : 0.075) + Math.max(0, voiceAccentPulse) * 0.025;
     grad.addColorStop(0, "rgba(255, 255, 255, 0)");
-    grad.addColorStop(0.5, "rgba(255, 255, 255, 0.08)");
+    grad.addColorStop(0.5, `rgba(255, 255, 255, ${sweepAlpha.toFixed(3)})`);
     grad.addColorStop(1, "rgba(255, 255, 255, 0)");
     ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+
+  // Smooth intro settle & outro crossfade synced with audio fade-out
+  if (progress < 0.025) {
+    ctx.save();
+    ctx.fillStyle = `rgba(0, 0, 0, ${(1 - progress / 0.025) * 0.28})`;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  } else if (progress > 0.96) {
+    ctx.save();
+    ctx.fillStyle = `rgba(0, 0, 0, ${((progress - 0.96) / 0.04) * 0.22})`;
     ctx.fillRect(0, 0, width, height);
     ctx.restore();
   }
@@ -240,6 +283,112 @@ function drawMotionFrame(
   }
 }
 
+/**
+ * Schedules subtle, auto-ducked ambient commercial background music aligned to total duration.
+ */
+function startAmbientBackgroundMusic(
+  audioContext: AudioContext,
+  destinationNode: MediaStreamAudioDestinationNode,
+  opts: {
+    totalSeconds: number;
+    voiceDelay: number;
+    voiceDuration: number;
+    hasVoice: boolean;
+    style: Exclude<BackgroundMusicStyle, "none">;
+  }
+): () => void {
+  const { totalSeconds, voiceDelay, voiceDuration, hasVoice, style } = opts;
+  const masterGain = audioContext.createGain();
+  const filter = audioContext.createBiquadFilter();
+  filter.type = "lowpass";
+  filter.frequency.value = style === "upbeat_promo" ? 780 : 460;
+  filter.Q.value = 0.7;
+
+  const now = audioContext.currentTime;
+  const baseLevel = hasVoice ? 0.075 : 0.18;
+  const outroLiftLevel = hasVoice ? 0.12 : 0.18;
+  const fadeOutStart = Math.max(0.2, totalSeconds - 0.85);
+
+  masterGain.gain.setValueAtTime(0.0001, now);
+  masterGain.gain.linearRampToValueAtTime(baseLevel, now + Math.min(0.6, totalSeconds * 0.15));
+
+  if (hasVoice && voiceDuration > 0 && voiceDelay + voiceDuration < fadeOutStart) {
+    const voiceEndTime = now + voiceDelay + voiceDuration;
+    masterGain.gain.setValueAtTime(baseLevel, voiceEndTime);
+    masterGain.gain.linearRampToValueAtTime(outroLiftLevel, Math.min(now + fadeOutStart, voiceEndTime + 0.35));
+  }
+
+  masterGain.gain.setValueAtTime(hasVoice ? baseLevel : outroLiftLevel, now + fadeOutStart);
+  masterGain.gain.exponentialRampToValueAtTime(0.0001, now + totalSeconds);
+
+  filter.connect(masterGain);
+  masterGain.connect(destinationNode);
+
+  // Warm commercial chord progression (Cmaj7 -> Am7 -> Fmaj7 -> G6) looping smoothly
+  const chords =
+    style === "upbeat_promo"
+      ? [
+          [261.63, 329.63, 392.0],
+          [220.0, 261.63, 329.63],
+          [174.61, 220.0, 261.63],
+          [196.0, 246.94, 293.66],
+        ]
+      : [
+          [261.63, 329.63, 493.88],
+          [220.0, 261.63, 392.0],
+          [174.61, 220.0, 329.63],
+          [196.0, 246.94, 329.63],
+        ];
+
+  const activeOscs: OscillatorNode[] = [];
+  const beatDuration = style === "upbeat_promo" ? 2.5 : 3.75;
+  let t = 0;
+  let chordIdx = 0;
+
+  while (t < totalSeconds) {
+    const chord = chords[chordIdx % chords.length];
+    const segDur = Math.min(beatDuration, totalSeconds - t);
+    if (segDur <= 0.15) break;
+
+    for (const freq of chord) {
+      const osc = audioContext.createOscillator();
+      const noteGain = audioContext.createGain();
+      osc.type = style === "upbeat_promo" ? "triangle" : "sine";
+      osc.frequency.setValueAtTime(freq, now + t);
+
+      noteGain.gain.setValueAtTime(0.0001, now + t);
+      noteGain.gain.linearRampToValueAtTime(0.22, now + t + Math.min(0.35, segDur * 0.3));
+      noteGain.gain.setValueAtTime(0.22, now + t + Math.max(0.05, segDur - 0.35));
+      noteGain.gain.linearRampToValueAtTime(0.0001, now + t + segDur);
+
+      osc.connect(noteGain);
+      noteGain.connect(filter);
+      osc.start(now + t);
+      osc.stop(now + t + segDur + 0.02);
+      activeOscs.push(osc);
+    }
+
+    t += beatDuration;
+    chordIdx++;
+  }
+
+  return () => {
+    for (const osc of activeOscs) {
+      try {
+        osc.stop();
+        osc.disconnect();
+      } catch {
+        // already stopped
+      }
+    }
+    try {
+      masterGain.disconnect();
+    } catch {
+      // ignore
+    }
+  };
+}
+
 export async function generateVideoFromImage(
   options: ImageToVideoOptions
 ): Promise<ImageToVideoResult> {
@@ -252,6 +401,7 @@ export async function generateVideoFromImage(
     cameraMovement = "Zoom In",
     framingMode = "contain_blur",
     audioBlob,
+    backgroundMusic = "soft_corporate",
     onProgress,
   } = options;
 
@@ -279,44 +429,85 @@ export async function generateVideoFromImage(
   if (!ctx) throw new Error("Could not initialize 2D canvas context");
 
   const fps = 30;
-  const durationMs = Math.round(durationSeconds * 1000);
 
-  // Audio setup if provided
+  // Audio setup: decode voiceover first so we know its exact duration & never cut off final words
   let audioContext: AudioContext | null = null;
-  let audioSourceNode: AudioNode | null = null;
+  let audioSourceNode: AudioBufferSourceNode | null = null;
+  let decodedVoiceBuffer: AudioBuffer | null = null;
   let audioDestinationNode: MediaStreamAudioDestinationNode | null = null;
+  let stopMusicFn: (() => void) | null = null;
 
-  if (audioBlob) {
+  const shouldInitAudio = Boolean(audioBlob) || backgroundMusic !== "none";
+  if (shouldInitAudio) {
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       audioContext = new AudioCtx();
-      const arrayBuffer = await audioBlob.arrayBuffer();
-      const decodedBuffer = await audioContext.decodeAudioData(arrayBuffer);
-      const bufferSource = audioContext.createBufferSource();
-      bufferSource.buffer = decodedBuffer;
-      bufferSource.loop = true;
+      if (audioContext.state === "suspended") {
+        await audioContext.resume();
+      }
       audioDestinationNode = audioContext.createMediaStreamDestination();
-      bufferSource.connect(audioDestinationNode);
-      audioSourceNode = bufferSource;
+
+      if (audioBlob) {
+        const arrayBuffer = await audioBlob.arrayBuffer();
+        decodedVoiceBuffer = await audioContext.decodeAudioData(arrayBuffer.slice(0));
+        const bufferSource = audioContext.createBufferSource();
+        bufferSource.buffer = decodedVoiceBuffer;
+        // CRITICAL: Never loop voiceover and never accelerate speech speed
+        bufferSource.loop = false;
+        bufferSource.playbackRate.value = 1.0;
+
+        const voiceGain = audioContext.createGain();
+        voiceGain.gain.value = 1.0;
+        bufferSource.connect(voiceGain);
+        voiceGain.connect(audioDestinationNode);
+        audioSourceNode = bufferSource;
+      }
     } catch (e) {
-      console.warn("Audio attach failed, continuing video-only:", e);
+      console.warn("Audio attach note:", e);
     }
   }
+
+  // Synchronize video duration with voiceover so final words always finish before the video ends
+  const voiceDelaySeconds = decodedVoiceBuffer ? 0.25 : 0;
+  const voiceDurationSeconds = decodedVoiceBuffer ? decodedVoiceBuffer.duration : 0;
+  const actualDurationSeconds = decodedVoiceBuffer
+    ? Math.max(durationSeconds, Number((voiceDelaySeconds + voiceDurationSeconds + 0.65).toFixed(2)))
+    : durationSeconds;
+  const durationMs = Math.round(actualDurationSeconds * 1000);
+
+  const voiceTiming: FrameVoiceTiming = {
+    hasVoice: Boolean(decodedVoiceBuffer),
+    voiceStartProgress: decodedVoiceBuffer ? voiceDelaySeconds / actualDurationSeconds : 0,
+    voiceEndProgress: decodedVoiceBuffer
+      ? Math.min(0.96, (voiceDelaySeconds + voiceDurationSeconds) / actualDurationSeconds)
+      : 1,
+  };
 
   const canvasStream = canvas.captureStream(fps);
   if (audioDestinationNode && audioDestinationNode.stream.getAudioTracks().length > 0) {
     canvasStream.addTrack(audioDestinationNode.stream.getAudioTracks()[0]);
   }
 
-  const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-    ? "video/webm;codecs=vp9"
-    : MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
-    ? "video/webm;codecs=vp8"
-    : "video/webm";
+  const hasAudioTrack = canvasStream.getAudioTracks().length > 0;
+  const mimeCandidates = hasAudioTrack
+    ? [
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp8,opus",
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8",
+        "video/webm",
+      ]
+    : [
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8",
+        "video/webm",
+      ];
+  const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "video/webm";
 
   const recorder = new MediaRecorder(canvasStream, {
     mimeType,
     videoBitsPerSecond: 6_000_000,
+    ...(hasAudioTrack ? { audioBitsPerSecond: 128_000 } : {}),
   });
 
   const chunks: Blob[] = [];
@@ -348,17 +539,32 @@ export async function generateVideoFromImage(
   const safeMargin = (isMismatched && framingMode !== "smart_crop") ? 0.94 : 1.0;
   const baseScale = Math.min(scaleX, scaleY) * safeMargin;
 
-  onProgress?.(15, `Synthesizing ${motionStyle} motion with ${cameraMovement}...`);
+  onProgress?.(15, `Synthesizing ${motionStyle} motion (${actualDurationSeconds.toFixed(1)}s synced)...`);
 
   // Render first frame before recording starts so initial frame is primed
-  drawMotionFrame(ctx, img, width, height, imgW, imgH, baseScale, 0, motionStyle, cameraMovement, framingMode);
+  drawMotionFrame(ctx, img, width, height, imgW, imgH, baseScale, 0, motionStyle, cameraMovement, framingMode, voiceTiming);
 
   recorder.start(100);
-  if (audioSourceNode && audioSourceNode instanceof AudioBufferSourceNode) {
-    try {
-      audioSourceNode.start();
-    } catch (err) {
-      console.warn("AudioBufferSource start note:", err);
+  if (audioContext && audioDestinationNode) {
+    if (audioSourceNode) {
+      try {
+        audioSourceNode.start(audioContext.currentTime + voiceDelaySeconds);
+      } catch (err) {
+        console.warn("AudioBufferSource start note:", err);
+      }
+    }
+    if (backgroundMusic !== "none") {
+      try {
+        stopMusicFn = startAmbientBackgroundMusic(audioContext, audioDestinationNode, {
+          totalSeconds: actualDurationSeconds,
+          voiceDelay: voiceDelaySeconds,
+          voiceDuration: voiceDurationSeconds,
+          hasVoice: Boolean(decodedVoiceBuffer),
+          style: backgroundMusic,
+        });
+      } catch (musicErr) {
+        console.warn("Background music synth note:", musicErr);
+      }
     }
   }
 
@@ -382,12 +588,13 @@ export async function generateVideoFromImage(
         progress,
         motionStyle,
         cameraMovement,
-        framingMode
+        framingMode,
+        voiceTiming
       );
 
       const pct = Math.min(80, 15 + Math.round(progress * 65));
       const secs = (elapsed / 1000).toFixed(1);
-      onProgress?.(pct, `Recording motion: ${secs}s / ${durationSeconds}s (${Math.round(progress * 100)}%)...`);
+      onProgress?.(pct, `Recording motion: ${secs}s / ${actualDurationSeconds.toFixed(1)}s (${Math.round(progress * 100)}%)...`);
 
       if (elapsed >= durationMs) {
         resolve();
@@ -400,11 +607,12 @@ export async function generateVideoFromImage(
   });
 
   // Short pause to ensure final frame presentation timestamp is flushed
-  await new Promise((r) => setTimeout(r, 120));
+  await new Promise((r) => setTimeout(r, 150));
 
   onProgress?.(82, "Finalizing video capture...");
   recorder.stop();
-  if (audioSourceNode && audioSourceNode instanceof AudioBufferSourceNode) {
+  if (stopMusicFn) stopMusicFn();
+  if (audioSourceNode) {
     try {
       audioSourceNode.stop();
     } catch (err) {
@@ -438,7 +646,7 @@ export async function generateVideoFromImage(
   return {
     videoBlob: finalMp4Blob,
     videoUrl,
-    duration: durationSeconds,
+    duration: actualDurationSeconds,
     width,
     height,
     aspectRatio,

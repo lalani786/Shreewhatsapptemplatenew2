@@ -22,6 +22,7 @@ interface PromoVideoAudioOptions {
   minDurationMs?: number;
   maxDurationMs?: number;
   isRTL?: boolean;
+  fitMode?: "cover" | "contain";
 }
 
 async function audioSourceToArrayBuffer(src: string): Promise<ArrayBuffer> {
@@ -123,7 +124,8 @@ function drawFrame(
   h: number,
   progress: number,
   text: string,
-  forceRTL?: boolean
+  forceRTL?: boolean,
+  fitMode: "cover" | "contain" = "cover"
 ) {
   const isVideo = source instanceof HTMLVideoElement;
   ctx.clearRect(0, 0, w, h);
@@ -135,16 +137,25 @@ function drawFrame(
     const vH = video.videoHeight || h;
     const vAspect = vW / vH;
     const canvasAspect = w / h;
-    let sx = 0, sy = 0, sw = vW, sh = vH;
-    if (vAspect > canvasAspect) {
-      sw = vH * canvasAspect;
-      sx = (vW - sw) / 2;
+    if (fitMode === "contain") {
+      ctx.fillStyle = "#09090b";
+      ctx.fillRect(0, 0, w, h);
+      const scale = Math.min(w / vW, h / vH);
+      const dw = vW * scale;
+      const dh = vH * scale;
+      ctx.drawImage(video, 0, 0, vW, vH, (w - dw) / 2, (h - dh) / 2, dw, dh);
     } else {
-      sh = vW / canvasAspect;
-      sy = (vH - sh) / 2;
+      let sx = 0, sy = 0, sw = vW, sh = vH;
+      if (vAspect > canvasAspect) {
+        sw = vH * canvasAspect;
+        sx = (vW - sw) / 2;
+      } else {
+        sh = vW / canvasAspect;
+        sy = (vH - sh) / 2;
+      }
+      // Render the active animated video frame directly to canvas
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
     }
-    // Render the active animated video frame directly to canvas
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
   } else {
     const img = source as HTMLImageElement;
     const zoom = 1.0 + 0.25 * easeInOutCubic(progress);
@@ -219,6 +230,7 @@ export async function createPromoVideoWithAudio(opts: PromoVideoAudioOptions): P
     minDurationMs = 5000,
     maxDurationMs = 60000,
     isRTL,
+    fitMode = "cover",
   } = opts;
 
   let mediaSource: HTMLVideoElement | HTMLImageElement;
@@ -443,7 +455,7 @@ export async function createPromoVideoWithAudio(opts: PromoVideoAudioOptions): P
         return;
       }
       const progress = Math.min(1, elapsed / targetDurMs);
-      drawFrame(ctx, mediaSource, width, height, progress, text, isRTL);
+      drawFrame(ctx, mediaSource, width, height, progress, text, isRTL, fitMode);
       requestAnimationFrame(renderFrame);
     };
     renderFrame();

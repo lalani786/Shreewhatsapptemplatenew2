@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import AspectRatioSelector from "@/components/ai-template/AspectRatioSelector";
 import { IMAGE_ASPECT_RATIOS, type ImageAspectRatio } from "@/lib/imageAspectRatio";
 import {
@@ -47,6 +47,7 @@ import {
   generateVideoFromImage,
   type MotionStyle,
   type CameraMovement,
+  type BackgroundMusicStyle,
 } from "@/lib/imageToVideoEngine";
 import {
   type FramingMode,
@@ -64,20 +65,27 @@ import {
   SUPPORTED_LANGUAGES,
   getVoicesForLanguage,
   isRtlLanguage,
-  getScriptPromptGuidance,
-  VIDEO_DURATIONS,
 } from "@/types/ai.types";
 import { synthesizeVoiceAudio, validateScriptForLanguage } from "@/lib/voiceSynthesis";
-import { generateNvidiaChatCompletion } from "@/lib/nvidiaAccess";
+import { base64ToAudioBlob, detectAudioMimeType, toAudioDataUri } from "@/lib/voiceGenderProcessor";
+import { createPromoVideoWithAudio } from "@/lib/createPromoVideoWithAudio";
+import {
+  FIXED_DURATION_OPTIONS,
+  DURATION_WORD_BOUNDS,
+  analyzeScriptTiming,
+  evaluateDurationFit,
+  measureAudioBlobDuration,
+  pickBucketForSpeechDuration,
+  type FixedVideoDuration,
+  type VideoDurationSelection,
+} from "@/lib/voiceTiming";
+import {
+  generateDynamicVoiceScript,
+  shortenVoiceScriptWithAi,
+} from "@/lib/dynamicScriptAi";
 
-function base64ToBlob(base64: string, mimeType = "audio/mpeg"): Blob {
-  const byteChars = atob(base64);
-  const byteNumbers = new Array(byteChars.length);
-  for (let i = 0; i < byteChars.length; i++) {
-    byteNumbers[i] = byteChars.charCodeAt(i);
-  }
-  const byteArray = new Uint8Array(byteNumbers);
-  return new Blob([byteArray], { type: mimeType });
+function base64ToBlob(base64: string): Blob {
+  return base64ToAudioBlob(base64);
 }
 
 interface CustomImageToVideoProps {
@@ -135,7 +143,8 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
   const [videoPrompt, setVideoPrompt] = useState<string>(
     "Cinematic commercial product showcase with dynamic lighting and camera motion"
   );
-  const [duration, setDuration] = useState<number>(5);
+  const [durationMode, setDurationMode] = useState<VideoDurationSelection>("auto");
+  const [backgroundMusic, setBackgroundMusic] = useState<BackgroundMusicStyle>("soft_corporate");
   const [aspectRatio, setAspectRatio] = useState<ImageAspectRatio>("1:1");
   const [resolution, setResolution] = useState<"720p" | "1080p">("720p");
   const [framingMode, setFramingMode] = useState<FramingMode>("contain_blur");
@@ -159,16 +168,47 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
 
   // Multilingual Voiceover & Script state
   const [enableVoiceover, setEnableVoiceover] = useState<boolean>(true);
-  const [voiceoverLanguage, setVoiceoverLanguage] = useState<string>("hi");
+  const [voiceoverLanguage, setVoiceoverLanguage] = useState<string>("hi-IN");
   const [voiceGender, setVoiceGender] = useState<"female" | "male">("female");
-  const [selectedVoiceId, setSelectedVoiceId] = useState<string>("hi-female-swara");
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>("hi-female-1");
   const [voiceoverScript, setVoiceoverScript] = useState<string>("");
   const [isGeneratingScript, setIsGeneratingScript] = useState<boolean>(false);
+  const [isShorteningScript, setIsShorteningScript] = useState<boolean>(false);
   const [isPreviewingVoice, setIsPreviewingVoice] = useState<boolean>(false);
   const [isDownloadingVoice, setIsDownloadingVoice] = useState<boolean>(false);
   const [voiceAudioBase64, setVoiceAudioBase64] = useState<string | null>(null);
   const [voiceAudioBlob, setVoiceAudioBlob] = useState<Blob | null>(null);
+  const [actualVoiceDurationSec, setActualVoiceDurationSec] = useState<number | null>(null);
   const voicePreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Real-time script timing & Auto Duration calculation
+  const scriptTiming = useMemo(
+    () => analyzeScriptTiming(voiceoverScript, voiceoverLanguage),
+    [voiceoverScript, voiceoverLanguage]
+  );
+
+  const effectiveSpeechSeconds =
+    actualVoiceDurationSec && actualVoiceDurationSec > 0
+      ? actualVoiceDurationSec
+      : scriptTiming.estimatedSpeechSeconds;
+
+  const duration: FixedVideoDuration = useMemo(() => {
+    if (durationMode !== "auto") return durationMode;
+    if (scriptTiming.isEmpty && !actualVoiceDurationSec) return 15;
+    return pickBucketForSpeechDuration(effectiveSpeechSeconds);
+  }, [durationMode, scriptTiming.isEmpty, actualVoiceDurationSec, effectiveSpeechSeconds]);
+
+  const durationFit = useMemo(() => {
+    if (durationMode === "auto") {
+      return {
+        fits: true,
+        overflowSeconds: 0,
+        maxRecommendedWords: DURATION_WORD_BOUNDS[duration].maxWords,
+        recommendedDuration: duration,
+      };
+    }
+    return evaluateDurationFit(scriptTiming, durationMode, actualVoiceDurationSec);
+  }, [durationMode, duration, scriptTiming, actualVoiceDurationSec]);
 
   // Social share dialog
   const [isSocialPostOpen, setIsSocialPostOpen] = useState(false);
@@ -487,6 +527,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     }
     setVoiceAudioBase64(null);
     setVoiceAudioBlob(null);
+    setActualVoiceDurationSec(null);
     const voices = getVoicesForLanguage(newLangId, voiceGender);
     if (voices.length > 0) {
       setSelectedVoiceId(voices[0].id);
@@ -503,6 +544,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
     }
     setVoiceAudioBase64(null);
     setVoiceAudioBlob(null);
+    setActualVoiceDurationSec(null);
     const voices = getVoicesForLanguage(voiceoverLanguage, gender);
     if (voices.length > 0) {
       setSelectedVoiceId(voices[0].id);
@@ -545,7 +587,12 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
         const blob = base64ToBlob(synthResult.audioBase64);
         setVoiceAudioBlob(blob);
 
-        const audio = new Audio(`data:audio/mpeg;base64,${synthResult.audioBase64}`);
+        const realDur = await measureAudioBlobDuration(blob);
+        if (realDur > 0) {
+          setActualVoiceDurationSec(Number(realDur.toFixed(1)));
+        }
+
+        const audio = new Audio(toAudioDataUri(synthResult.audioBase64));
         voicePreviewAudioRef.current = audio;
         audio.onended = () => setIsPreviewingVoice(false);
         audio.onerror = () => {
@@ -553,7 +600,7 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
           toast.error("Audio playback error");
         };
         await audio.play();
-        toast.success(`Playing native ${langObj?.nativeName || "voice"} preview`);
+        toast.success(`Playing ${voiceGender === "male" ? "Male" : "Female"} ${langObj?.nativeName || "voice"} preview${realDur > 0 ? ` (${realDur.toFixed(1)}s)` : ""}`);
       } else {
         throw new Error("Unable to synthesize audio. Check network connection or API Setup.");
       }
@@ -562,6 +609,8 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(text);
+        utterance.rate = 1.0;
+        utterance.pitch = voiceGender === "male" ? 0.76 : 1.08;
         const voices = window.speechSynthesis.getVoices();
         const langPrefix = voiceoverLanguage.split("-")[0].toLowerCase();
         const matchedVoice = voices.find((v) =>
@@ -581,11 +630,10 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
         window.speechSynthesis.speak(utterance);
         toast.success(`Playing native voiceover with browser speech engine (${voiceoverLanguage})`);
       } else {
+        setIsPreviewingVoice(false);
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(msg || "Failed to generate voice preview");
       }
-    } finally {
-      setIsPreviewingVoice(false);
     }
   };
 
@@ -609,18 +657,22 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
         });
         b64 = res.audioBase64;
         setVoiceAudioBase64(b64);
-        setVoiceAudioBlob(base64ToBlob(b64));
+        const blob = base64ToBlob(b64);
+        setVoiceAudioBlob(blob);
+        const realDur = await measureAudioBlobDuration(blob);
+        if (realDur > 0) setActualVoiceDurationSec(Number(realDur.toFixed(1)));
       }
       const blob = base64ToBlob(b64);
+      const ext = detectAudioMimeType(b64) === "audio/wav" ? "wav" : "mp3";
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `voiceover_${voiceoverLanguage}_${Date.now()}.mp3`;
+      a.download = `voiceover_${voiceoverLanguage}_${voiceGender}_${Date.now()}.${ext}`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      toast.success("Voiceover MP3 downloaded!");
+      toast.success(`Voiceover .${ext} downloaded!`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       toast.error(msg || "Failed to download voiceover");
@@ -630,305 +682,76 @@ export default function CustomImageToVideo({ onBackToTemplates, availableKeys = 
   };
 
   const handleGenerateVoiceScript = async () => {
-    const promptToUse = (customInstructions || videoPrompt || "").trim();
-    if (!promptToUse) {
-      toast.error("Please enter Custom Instructions or Video Prompt first.");
+    if (!customInstructions.trim() && !videoPrompt.trim() && !imagePreviewUrl) {
+      toast.error("Please upload an image or enter Custom Instructions / Video Prompt first.");
       return;
     }
 
     setIsGeneratingScript(true);
+    const providerLabel = textProvider === "nvidia" ? "NVIDIA AI" : "Google Gemini";
+    const durationLabel = durationMode === "auto" ? "Auto duration" : `${durationMode}s`;
+    toast.info(`Generating dynamic promotional voice script (${durationLabel}) with ${providerLabel}...`);
 
     try {
-      // 1. Extract brand name and identify domain & features from user instructions
-      const lower = promptToUse.toLowerCase();
-      const hasDevanagari = /[\u0900-\u097F]/.test(promptToUse);
-      const isEnglishPrompt = !hasDevanagari && !voiceoverLanguage.startsWith("gu") && !voiceoverLanguage.startsWith("ur") && !voiceoverLanguage.startsWith("ar");
+      const result = await generateDynamicVoiceScript({
+        customInstructions,
+        videoMotionPrompt: videoPrompt,
+        imageUrl: imagePreviewUrl || undefined,
+        textProvider,
+        languageId: voiceoverLanguage,
+        voiceGender,
+        durationSelection: durationMode,
+        aspectRatio,
+      });
 
-      // Extract clean brand/product name (e.g. "Shiree POS ERP Pharmacy Billing" from "Shiree POS ERP Pharmacy Billing 1 Click Scan Purchase Entry Bill Data Save")
-      const featureDelimiters = /\b(1[- ]?click|scan|purchase\s*entry|bill\s*data|save|gst|fast|instant|automated|inventory|batch|expiry)\b/i;
-      const delimiterMatch = promptToUse.search(featureDelimiters);
-      let brandName = "";
-      if (delimiterMatch > 3) {
-        brandName = promptToUse.substring(0, delimiterMatch).trim().replace(/[-–:,]+$/, "").trim();
-      } else {
-        const words = promptToUse.split(/\s+/);
-        brandName = words.length <= 5 ? promptToUse : words.slice(0, 5).join(" ");
-      }
-      if (!brandName || brandName.length < 3) {
-        brandName = "Shiree POS ERP Pharmacy Billing";
-      }
-
-      // If prompt is in English and language was left on default 'hi', switch to 'en' for authentic English voiceover
-      let activeLang = voiceoverLanguage;
-      if (isEnglishPrompt && voiceoverLanguage === "hi") {
-        activeLang = "en";
-        setVoiceoverLanguage("en");
-      }
-
-      const langObj = SUPPORTED_LANGUAGES.find((l) => l.id === activeLang);
-      toast.info(`Generating detailed promotional voice script (${duration}s) with ${textProvider === "nvidia" ? "NVIDIA Nemotron" : "Google Gemini"}...`);
-
-      const isPharmacy = lower.includes("pharmacy") || lower.includes("medicine") || lower.includes("chemist") || lower.includes("medical") || lower.includes("drug") || lower.includes("rx");
-      const isPOS = lower.includes("pos") || lower.includes("billing") || lower.includes("retail") || lower.includes("barcode") || lower.includes("checkout") || lower.includes("erp");
-      const isMarketingApp = lower.includes("whatsapp") || lower.includes("marketing") || lower.includes("poster") || lower.includes("social") || lower.includes("template");
-
-      let generatedScript = "";
-      const targetWordsDesc = duration === 5 ? "10–12 words" : duration === 10 ? "20–25 words" : duration === 15 ? "35–40 words" : duration === 30 ? "70–75 words" : "140–150 words";
-
-      // 1. Direct NVIDIA Nemotron Reasoning if selected
-      if (textProvider === "nvidia") {
-        try {
-          const scriptGuidance = getScriptPromptGuidance(activeLang, (duration as VideoDuration) || 15);
-          const personaTone = voiceGender === "male"
-            ? "Bold, energetic, confident commercial male voiceover persona with crisp, punchy articulation"
-            : "Warm, vibrant, engaging commercial female voiceover persona with captivating storytelling flow";
-
-          const systemPrompt = `You are an expert commercial video director, multilingual advertising copywriter, and voiceover producer.
-You create high-converting, professional, detailed promotional video voiceover scripts for commercial advertisements.
-Voice Persona: ${personaTone}.
-CRITICAL RULES:
-- Script MUST be written in genuine native ${langObj?.label || "English"}.
-- STRUCTURE:
-  1. Attention-grabbing headline hook (e.g. "Elevate your pharmacy! 🚀 Discover ${brandName}...").
-  2. Detailed workflow and core feature breakdown from user instructions (e.g. lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry, save bill data effortlessly).
-  3. Clear business value, unmatched accuracy, and time-saving efficiency.
-  4. Compelling call-to-action (CTA).
-- Incorporate appropriate festive or commercial emojis.
-- Strictly adhere to target duration (${duration} seconds, target: ${targetWordsDesc}).
-- Return ONLY the final spoken script without scene headings, quotation marks, or stage directions.`;
-
-          const userPrompt = `Create a comprehensive, high-converting promotional commercial voiceover script based on these instructions:
-CUSTOM INSTRUCTIONS:
-"${promptToUse}"
-
-TIMING & CONSTRAINTS:
-- Video Duration: ${duration} seconds (${targetWordsDesc})
-${scriptGuidance}
-
-Generate the detailed promotional voiceover script now:`;
-
-          const res = await generateNvidiaChatCompletion({
-            model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            temperature: 0.65,
-            maxTokens: 2048,
-          });
-
-          const text = (res.content || "").trim();
-          const templateMatch = text.match(/TEMPLATE:\s*([\s\S]*?)(?=IMAGE_PROMPT:|$)/i);
-          generatedScript = templateMatch ? templateMatch[1].trim() : text;
-        } catch (nvidiaErr) {
-          console.warn("NVIDIA Nemotron reasoning fallback notice:", nvidiaErr);
-        }
-      }
-
-      // 2. Google Gemini / Supabase Edge Function
-      if (!generatedScript) {
-        try {
-          const timeoutPromise = new Promise<{ data: null }>((resolve) =>
-            setTimeout(() => resolve({ data: null }), 30000)
-          );
-          const response = await Promise.race([
-            supabase.functions.invoke("generate-template", {
-              body: {
-                type: "video_template",
-                customPrompt: `${promptToUse}\nBrand/Product: ${brandName}\nTarget duration: ${duration} seconds (${targetWordsDesc}). Generate a detailed commercial promotional voiceover script covering lightning-fast billing, inventory batch/expiry tracking, GST compliance, 1-click purchase entry, saving bill data effortlessly, with emojis and live demo CTA.`,
-                businessType: isPharmacy ? "Pharmacy & Medical Software" : isPOS ? "Retail Point of Sale & Store Management" : "Modern Business & Retail",
-                productCategory: brandName,
-                textProvider,
-                voiceoverLanguage: activeLang,
-                voiceGender,
-                videoDuration: duration,
-                videoAspectRatio: aspectRatio,
-                selectedVoiceId,
-              },
-            }),
-            timeoutPromise,
-          ]);
-
-          if (response?.data?.template) {
-            generatedScript = response.data.template.trim();
-          }
-        } catch (edgeErr) {
-          console.warn("Edge function script generation notice:", edgeErr);
-        }
-      }
-
-      // 3. High-Quality Domain-Aware Fallback Generator with Full Duration Scaling & Exact Brand Logic
-      if (!generatedScript) {
-        if (activeLang === "hi") {
-          if (isPharmacy) {
-            if (duration === 5) {
-              generatedScript = `धमाकेदार फार्मेसी बिलिंग! 🚀 ${brandName} के साथ 1-क्लिक परचेस एंट्री और एक्सपायरी ट्रैकिंग। आज ही फ्री डेमो लें! ✨`;
-            } else if (duration === 10) {
-              generatedScript = `नमस्ते दोस्तों! पेश है ${brandName}। 🚀 सुपरफास्ट फार्मेसी बिलिंग, बैच-एक्सपायरी ट्रैकिंग और 1-क्लिक परचेस एंट्री। आज ही संपर्क करें! ✨`;
-            } else if (duration === 15) {
-              generatedScript = `नमस्ते दोस्तों! अपनी फार्मेसी को दें एक नई आधुनिक रफ्तार! 🚀 पेश है ${brandName}: सुपरफास्ट काउंटर बिलिंग, सटीक मेडिसिन इन्वेंटरी (बैच और एक्सपायरी ट्रैकिंग), 100% जीएसटी कंप्लायंस और सिर्फ 1-क्लिक में परचेस बिल स्कैनिंग। अपने वर्कफ़्लो को ऑटोमेट करें, बिल डेटा सुरक्षित सेव करें और समय बचाएं। आज ही संपर्क करें और पाएं फ्री लाइव डेमो! ✨`;
-            } else if (duration === 30) {
-              generatedScript = `नमस्ते दोस्तों! क्या आप अपनी फार्मेसी बिलिंग और दवा इन्वेंटरी को लेकर परेशान हैं? पेश है ${brandName}! 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, लेजर बारकोड स्कैनिंग से तुरंत बनाएं पक्के जीएसटी इनवॉइस। मेडिसिन स्टॉक, बैच नंबर और एक्सपायरी डेट को करें रियल-टाइम ट्रैक। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और कागजी बिलों को बनाएं डिजिटल रिकॉर्ड। अपनी फार्मेसी का समय बचाएं, गलतियों को दूर करें और मुनाफा बढ़ाएं। आज ही संपर्क करें और पाएं फ्री लाइव डेमो! ✨`;
-            } else {
-              generatedScript = `नमस्ते दोस्तों! अपनी फार्मेसी और मेडिकल स्टोर को दें एक नई आधुनिक रफ्तार! पेश है ${brandName} – मेडिकल स्टोर्स के लिए भारत का सबसे भरोसेमंद बिलिंग और इन्वेंटरी मैनेजमेंट सॉफ्टवेयर। 🚀 अब काउंटर पर करें सुपरफास्ट बिलिंग, लेजर बारकोड स्कैनिंग से तुरंत बनाएं पक्के जीएसटी इनवॉइस। मेडिसिन स्टॉक, बैच नंबर और एक्सपायरी डेट को करें रियल-टाइम ट्रैक। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और कागजी बिलों को बनाएं डिजिटल रिकॉर्ड। अपनी फार्मेसी का समय बचाएं, गलतियों को दूर करें और मुनाफा बढ़ाएं। हर काम होगा 100% ऑटोमैटिक और सुरक्षित। तो देर किस बात की? आज ही संपर्क करें और पाएं फ्री पर्सनलाइज्ड लाइव डेमो! ✨`;
-            }
-          } else if (isPOS) {
-            if (duration === 5) {
-              generatedScript = `धमाकेदार रिटेल पीओएस! 🚀 ${brandName} के साथ बारकोड स्कैनिंग और सुपरफास्ट बिलिंग सिर्फ 1-क्लिक में। आज ही शुरू करें! ✨`;
-            } else if (duration === 10) {
-              generatedScript = `नमस्ते दोस्तों! पेश है ${brandName}। 🚀 बारकोड स्कैनिंग, रियल-टाइम स्टॉक इन्वेंटरी और 1-क्लिक परचेस बिल एंट्री। आज ही फ्री डेमो लें! ✨`;
-            } else if (duration === 15) {
-              generatedScript = `नमस्ते दोस्तों! अपने रिटेल स्टोर को दें नई रफ्तार। 🚀 पेश है ${brandName}: सुपरफास्ट बारकोड बिलिंग, रियल-टाइम इन्वेंटरी और 1-क्लिक परचेस एंट्री से बिलिंग करें बेहद आसान। 100% जीएसटी इनवॉइसिंग और पक्के बिलिंग रिकॉर्ड। आज ही अपनाएं और फ्री डेमो लें! ✨`;
-            } else if (duration === 30) {
-              generatedScript = `नमस्ते दोस्तों! क्या आप अपने रिटेल स्टोर की बिलिंग और स्टॉक से परेशान हैं? पेश है ${brandName}! 🚀 बारकोड स्कैनिंग से करें सुपरफास्ट बिलिंग, ऑटोमैटिक जीएसटी इनवॉइसिंग और रियल-टाइम स्टॉक मैनेजमेंट। 1-क्लिक में परचेस बिल एंट्री करें, डेटा सेव करें और अपने स्टोर की बिक्री बढ़ाएं। आज ही फ्री डेमो के लिए संपर्क करें! ✨`;
-            } else {
-              generatedScript = `नमस्ते दोस्तों! अपने रिटेल कारोबार को बनाएं स्मार्ट, आधुनिक और सुपरफास्ट! 🚀 पेश है ${brandName} – भारत का सबसे भरोसेमंद रिटेल पीओएस बिलिंग और स्टोर मैनेजमेंट सॉफ्टवेयर। लेजर बारकोड स्कैनिंग के साथ काउंटर पर पाएं बिजली जैसी तेज बिलिंग। हर आइटम का स्टॉक, सेल्स रिपोर्ट और जीएसटी इनवॉइसिंग करें अपनी उंगलियों पर। सिर्फ 1-क्लिक में परचेस बिल स्कैन करें और इन्वेंटरी अपडेट करें। स्टोर चाहे छोटा हो या बड़ा, यह सॉफ्टवेयर आपके कारोबार को देगा नई ऊंचाई। आज ही कॉल करें और पाएं फ्री लाइव डेमो! ✨`;
-            }
-          } else {
-            if (duration === 5) {
-              generatedScript = `धमाकेदार ऑफर! 🚀 ${brandName} अब सबसे आसान और तेज। आज ही शुरू करें! ✨`;
-            } else if (duration === 10) {
-              generatedScript = `नमस्ते दोस्तों! पेश है ${brandName}। 🚀 स्मार्ट वर्कफ़्लो, ऑटोमेशन और हाई स्पीड के साथ। आज ही फ्री डेमो लें! ✨`;
-            } else if (duration === 15) {
-              generatedScript = `धमाकेदार ऑफर! 🚀 पेश है ${brandName}। अपने बिजनेस की बिक्री और कस्टमर रीच बढ़ाएं सुपरफास्ट अंदाज में। बेहतरीन क्वालिटी, ऑटोमैटिक डेटा सेव और भरोसेमंद सर्विस। आज ही हमसे संपर्क करें! ✨`;
-            } else if (duration === 30) {
-              generatedScript = `नमस्ते दोस्तों! क्या आप अपने बिजनेस को नई बुलंदी पर ले जाना चाहते हैं? पेश है ${brandName}! 🚀 आधुनिक तकनीक, 100% एक्यूरेसी और आसान ऑटोमेशन के साथ अपने रोजमर्रा के काम को बनाएं सुपरफास्ट। अपने ग्राहकों को दें बेहतरीन अनुभव और बढ़ाएं अपनी कमाई। अधिक जानकारी और स्पेशल ऑफर के लिए आज ही संपर्क करें! ✨`;
-            } else {
-              generatedScript = `नमस्ते दोस्तों! अपने बिजनेस को डिजिटल बनाने और सेल्स को कई गुना बढ़ाने का शानदार मौका! 🚀 पेश है ${brandName}। आधुनिक फीचर्स, सुपरफास्ट स्पीड और आसान यूजर इंटरफेस के साथ अब हर काम होगा चुटकियों में। आपका समय बचेगा, उत्पादकता बढ़ेगी और बिजनेस पहुंचेगा नए मुकाम पर। तो देर किस बात की? आज ही विजिट करें या तुरंत मैसेज भेजें और पाएं स्पेशल डिस्काउंट ऑफर! ✨`;
-            }
-          }
-        } else if (activeLang === "gu") {
-          if (isPharmacy) {
-            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${brandName}. 🚀 સુપરફાસ્ટ ફાર્મસી બિલિંગ, દવાઓનો સચોટ સ્ટોક (બેચ અને એક્સપાયરી ટ્રેકિંગ), ૧૦૦% જીએસટી કમ્પ્લાયન્સ અને માત્ર ૧-ક્લિકમાં પર્ચેઝ બિલ સ્કેનિંગ. તમારી ફાર્મસી બનાવો સંપૂર્ણ ડિજિટલ અને સમય બચાવો. આજે જ ફ્રી લાઇવ ડેમો માટે સંપર્ક કરો! ✨`;
-          } else {
-            generatedScript = `નમસ્તે મિત્રો! પ્રસ્તુત છે ${brandName}. 🚀 તમારા બિઝનેસ માટે સ્માર્ટ, વિશ્વસનીય અને સુપરફાસ્ટ સોલ્યુશન. ગ્રાહકો વધારો અને સેલ્સ બમણી કરો. આજે જ ફ્રી ડેમો મેળવો! ✨`;
-          }
-        } else if (activeLang === "ur") {
-          if (isPharmacy) {
-            generatedScript = `محترم دوستو! پیش ہے ${brandName}۔ 🚀 فارمیسی اور میڈیکل اسٹورز کے لیے تیز رفتار بلنگ، میڈیسن اسٹاک، بیچ نمبر، ایکسپائری ڈیٹ ٹریکنگ اور صرف 1-کلک میں پرچیز بل اسکیننگ۔ آج ہی رابطہ کریں اور مفت لائیو ڈیمو حاصل کریں! ✨`;
-          } else {
-            generatedScript = `محترم دوستو! پیش ہے ${brandName}۔ 🚀 آپ کے کاروبار کے لیے ایک اسمارٹ، تیز رفتار اور خودکار حل۔ آج ہی مفت لائیو ڈیمو حاصل کریں! ✨`;
-          }
-        } else if (activeLang === "ar") {
-          if (isPharmacy) {
-            generatedScript = `مرحباً بكم! نقدم لكم ${brandName}۔ 🚀 فواتير صيدلانية فائقة السرعة، إدارة ذكية لمخزون الأدوية، تتبع تواريخ الصلاحية والتشغيلات، ومسح فواتير الشراء بنقرة واحدة. ابدأ اليوم واحصل على عرض تجريبي مجاني! ✨`;
-          } else {
-            generatedScript = `مرحباً بكم! نقدم لكم ${brandName}۔ 🚀 الحل الذكي والمتكامل لتسريع أعمالكم وزيادة المبيعات بكل سهولة. تواصلوا معنا اليوم للحصول على عرض تجريبي! ✨`;
-          }
-        } else {
-          // English (Default for isEnglishPrompt)
-          if (isPharmacy) {
-            if (duration === 5) {
-              generatedScript = `Elevate your pharmacy! 🚀 Fast billing, batch/expiry tracking & 1-click purchase entry with ${brandName}. Get your free demo! ✨`;
-            } else if (duration === 10) {
-              generatedScript = `Elevate your pharmacy! 🚀 Discover ${brandName}: lightning-fast billing, expiry tracking & 1-click scan purchase entry. Experience innovation today! ✨`;
-            } else if (duration === 15) {
-              generatedScript = `Elevate your pharmacy! 🚀 Discover ${brandName}: lightning-fast billing, precise inventory (batch/expiry), GST compliance & 1-click purchase entry. Automate your workflow for unmatched accuracy & save bill data effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
-            } else if (duration === 30) {
-              generatedScript = `Elevate your pharmacy! 🚀 Discover ${brandName}: lightning-fast counter billing, precise medicine inventory with automated batch and expiry tracking, 100% GST compliance, and 1-click scan purchase entry. Automate your daily workflow for unmatched accuracy and save bill data effortlessly. Transform your pharmacy operations and boost profitability. Experience innovation today! Contact us now for a live demo. ✨`;
-            } else {
-              generatedScript = `Elevate your pharmacy and medical store to the next level! 🚀 Introducing ${brandName} – the ultimate all-in-one software engineered for modern pharmacy retailers and chemists. Experience lightning-fast counter billing with instant laser barcode scanning. Seamlessly track your complete medicine inventory with automated batch numbers and real-time expiry date alerts so you never lose stock value. Ensure 100% accurate GST-compliant invoicing, and convert paper supplier bills into digital records with our groundbreaking 1-click scan purchase entry. Automate your daily workflow, eliminate manual billing errors, and save vital bill data effortlessly. Save hours every single day, delight your customers with superfast checkout, and maximize your business profits. Experience innovation today! Contact us right now for a personalized live demo and special onboarding offer. ✨`;
-            }
-          } else if (isPOS) {
-            if (duration === 5) {
-              generatedScript = `Elevate your retail store! 🚀 Discover ${brandName}: lightning-fast barcode checkout & real-time stock inventory. Get started today! ✨`;
-            } else if (duration === 10) {
-              generatedScript = `Elevate your business! 🚀 Discover ${brandName}: fast barcode billing, inventory management & 1-click purchase entry. Contact us today! ✨`;
-            } else if (duration === 15) {
-              generatedScript = `Elevate your business! 🚀 Discover ${brandName}: lightning-fast barcode billing, real-time inventory management, GST compliance & 1-click scan purchase entry. Automate your workflow for unmatched accuracy & save bill data effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
-            } else if (duration === 30) {
-              generatedScript = `Elevate your business to new heights! 🚀 Discover ${brandName}: lightning-fast POS counter billing, comprehensive stock inventory tracking, instant GST invoicing, and 1-click purchase bill entry. Automate daily retail operations for unmatched accuracy, eliminate manual errors, and scale your sales effortlessly. Experience innovation today! Contact us now for a live demo. ✨`;
-            } else {
-              generatedScript = `Transform your retail store operations and accelerate your business growth! 🚀 Introducing ${brandName} – the ultimate smart Point of Sale (POS) and inventory management software engineered for retail store owners. Experience lightning-fast barcode checkout that keeps customer queues moving. Manage real-time stock levels, automated low-inventory alerts, multi-category tracking, and seamless GST invoice generation. Convert physical purchase invoices into digital inventory in seconds with 1-click scan purchase entry. Eliminate billing discrepancies, save hours every day, and make data-driven decisions that boost your bottom line. Contact us today for a free exclusive live demo! ✨`;
-            }
-          } else if (isMarketingApp) {
-            if (duration === 5) {
-              generatedScript = `Elevate your marketing! 🚀 1-click WhatsApp campaigns & stunning post templates with ${brandName}. Try it today! ✨`;
-            } else if (duration === 10) {
-              generatedScript = `Elevate your reach! 🚀 Discover ${brandName}: instant social media posters, promotional videos & WhatsApp marketing campaigns. ✨`;
-            } else if (duration === 15) {
-              generatedScript = `Elevate your marketing! 🚀 Discover ${brandName}: 1-click WhatsApp campaigns, stunning social media posters, and promotional video ads. Automate your customer outreach & grow your sales effortlessly. Experience innovation today! Contact us for a live demo. ✨`;
-            } else if (duration === 30) {
-              generatedScript = `Elevate your marketing to new heights! 🚀 Discover ${brandName} – the all-in-one WhatsApp Marketing and Social Media Post Creation Application. Create stunning festive templates, professional business banners, and video promotional ads in seconds. Launch high-converting WhatsApp marketing campaigns and reach thousands of customers instantly. Experience innovation today! Contact us now for a live demo. ✨`;
-            } else {
-              generatedScript = `Transform your digital marketing and supercharge your customer growth! 🚀 Introducing ${brandName} – India's most trusted WhatsApp Marketing and Social Media Content Creation Application. Easily design scroll-stopping promotional banners, holiday greetings, and high-converting video advertisements with zero design skills required. Automate personalized WhatsApp broadcasts, engage your customer base, and drive record sales. Save time, scale your brand identity, and stand out from the competition. Contact us today for an exclusive live demo and special promotional package! ✨`;
-            }
-          } else {
-            if (duration === 5) {
-              generatedScript = `Elevate your business! 🚀 Discover ${brandName}. Fast, smart, and automated. Get started today! ✨`;
-            } else if (duration === 10) {
-              generatedScript = `Elevate your operations! 🚀 Discover ${brandName}: lightning-fast workflow, automated data processing & seamless management. ✨`;
-            } else if (duration === 15) {
-              generatedScript = `Elevate your business! 🚀 Discover ${brandName}: lightning-fast workflow, automated data entry, and seamless management. Automate your work effortlessly for unmatched accuracy. Experience innovation today! Contact us for a live demo. ✨`;
-            } else if (duration === 30) {
-              generatedScript = `Elevate your business to new heights! 🚀 Discover ${brandName}: powerful workflow automation, instant data processing, and seamless management tools designed to scale your efficiency. Save hours of manual effort, eliminate mistakes, and delight your clients with exceptional speed. Experience innovation today! Contact us now for a live demo. ✨`;
-            } else {
-              generatedScript = `Transform your business operations and accelerate your growth! 🚀 Introducing ${brandName} – the ultimate smart solution engineered for speed, accuracy, and effortless automation. From instant data capture to comprehensive analytics and error-free execution, streamline every aspect of your daily workflow. Save time, maximize profitability, and stay ahead of the competition. Contact our team today to get started with an exclusive live demo! ✨`;
-            }
-          }
-        }
-      }
-
-      setVoiceoverScript(generatedScript);
+      setVoiceoverScript(result.script);
       setVoiceAudioBase64(null);
       setVoiceAudioBlob(null);
+      setActualVoiceDurationSec(null);
 
-      // Generate rich, detailed, multi-scene 4K video motion prompt matching domain & brand
-      let detailedMotionPrompt = "";
-      if (isPharmacy) {
-        detailedMotionPrompt = [
-          `Cinematic dynamic commercial video advertisement demonstrating ${brandName} in a modern retail pharmacy store. 4K ultra-realistic commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
-          `MULTI-SCENE MOTION SEQUENCE:`,
-          `Scene 1 (Store Opening & Aisle Pan): Smooth cinematic camera dolly gliding through modern pharmacy aisles with organized medicine racks, panning smoothly toward the well-lit billing counter.`,
-          `Scene 2 (Fast Barcode Billing): Pharmacist holding laser barcode scanner, scanning medicine box with crisp red laser line, demonstrating fast retail pharmacy billing workflow.`,
-          `Scene 3 (Stock & Batch Management): Camera tracks across medicine inventory shelves showing organized medicine cartons, batch numbers, and stock management organization.`,
-          `Scene 4 (Expiry Date Tracking): Clear view of billing counter desktop and tablet interface displaying expiry date management, batch verification, and inventory control.`,
-          `Scene 5 (1-Click Purchase Scan): Demonstration of 1-click purchase bill scanning where physical purchase invoice is scanned into digital automated purchase bill entry.`,
-          `Scene 6 (Hero Branding & Counter Shot): Wide cinematic hero shot of pharmacy billing counter with clean negative space for ${brandName} branding and animated call-to-action text overlay.`,
-          `MOTION DIRECTIVES: Continuous dynamic motion with smooth dolly forward, sweeping panning shots across medicine shelves, and close-up tracking shots of barcode scanning throughout ${duration}s runtime.`
-        ].join(" ");
-      } else if (isPOS) {
-        detailedMotionPrompt = [
-          `Cinematic dynamic commercial video advertisement demonstrating ${brandName} Retail POS and Store Management Software. 4K commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
-          `MULTI-SCENE MOTION SEQUENCE:`,
-          `Scene 1: Smooth camera dolly in introducing retail checkout counter and modern desktop running ${brandName} POS system.`,
-          `Scene 2: Retail operator scanning product barcode with active red laser line, demonstrating ultra-fast retail billing workflow.`,
-          `Scene 3: Panning shot across POS monitor displaying real-time stock levels, inventory tracking, and sales analytics charts.`,
-          `Scene 4: Instant GST invoice calculation on screen and thermal receipt printer swiftly printing clean receipt.`,
-          `Scene 5: Wide hero shot of retail counter with clean negative space for ${brandName} branding and call-to-action overlay.`,
-          `MOTION DIRECTIVES: Continuous dynamic motion throughout ${duration}s runtime with smooth camera dolly forward, sweeping panning shots, and natural operator actions.`
-        ].join(" ");
-      } else if (isMarketingApp) {
-        detailedMotionPrompt = [
-          `Cinematic dynamic commercial video advertisement showcasing ${brandName} - WhatsApp Marketing & Social Media Post App. 4K commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
-          `MULTI-SCENE MOTION SEQUENCE:`,
-          `Scene 1: Camera dolly in introducing bold ${brandName} app branding with smooth gradient light sweeps and modern app icon animation.`,
-          `Scene 2: Smartphone screen showing marketing message composer, contact targeting, and social media poster creation.`,
-          `Scene 3: Smooth animated UI transition showing one-click template customization and video promo previews.`,
-          `Scene 4: Wide hero workspace shot of smartphone alongside desktop marketing dashboard with clean negative space for ${brandName} branding and call-to-action.`,
-          `MOTION DIRECTIVES: Fluid continuous multi-frame motion throughout ${duration}s runtime with zero static freeze frames.`
-        ].join(" ");
-      } else {
-        detailedMotionPrompt = [
-          `Cinematic commercial promotional showcase for ${brandName}. Ultra-high definition 4K commercial cinematography, aspect ratio ${aspectRatio}, duration ${duration} seconds.`,
-          `MULTI-SCENE MOTION SEQUENCE:`,
-          `Scene 1: Sleek camera dolly introducing ${brandName} modern commercial showcase.`,
-          `Scene 2: Dynamic macro camera tracking shot across workflow features and high-speed execution.`,
-          `Scene 3: Smooth animated UI transition showing 1-click automation and instant processing.`,
-          `Scene 4: Wide hero shot with elegant studio lighting and clean negative space for ${brandName} branding and bold call-to-action.`,
-          `MOTION DIRECTIVES: Fluid continuous multi-frame motion throughout ${duration}s runtime with zero static freeze frames.`
-        ].join(" ");
+      if (result.motionPrompt) {
+        setVideoPrompt(result.motionPrompt);
       }
 
-      setVideoPrompt(detailedMotionPrompt);
-
-      toast.success("Detailed promotional voice script and 4K motion prompt generated! Click 'Preview' to hear the voiceover.");
+      const detected = analyzeScriptTiming(result.script, voiceoverLanguage);
+      toast.success(
+        durationMode === "auto"
+          ? `Script ready (~${detected.estimatedSpeechSeconds}s speech) — Auto Duration set to ${detected.autoBucketDuration}s!`
+          : `Promotional voice script generated for ${durationMode}s! Click 'Preview' to hear it.`
+      );
     } catch (err: unknown) {
       console.error("Generate script error:", err);
       const msg = err instanceof Error ? err.message : String(err);
       toast.error(msg || "Failed to generate promotional voice script");
     } finally {
       setIsGeneratingScript(false);
+    }
+  };
+
+  const handleShortenVoiceScript = async () => {
+    const trimmed = voiceoverScript.trim();
+    if (!trimmed || durationMode === "auto") return;
+
+    setIsShorteningScript(true);
+    toast.info(`Condensing script cleanly for ${durationMode}s video without rushing...`);
+    try {
+      const shortened = await shortenVoiceScriptWithAi({
+        currentScript: trimmed,
+        targetDuration: durationMode,
+        languageId: voiceoverLanguage,
+        textProvider,
+      });
+
+      setVoiceoverScript(shortened);
+      setVoiceAudioBase64(null);
+      setVoiceAudioBlob(null);
+      setActualVoiceDurationSec(null);
+      toast.success(`Script condensed to fit ${durationMode}s cleanly!`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(msg || "Failed to shorten script");
+    } finally {
+      setIsShorteningScript(false);
     }
   };
 
@@ -1085,8 +908,10 @@ Generate the detailed promotional voiceover script now:`;
       let usedProvider = selectedProvider;
       let usedModel = "Built-in High-Speed MP4";
 
-      // Prepare voiceover audio blob if script exists
+      // Prepare voiceover audio blob if script exists & measure real duration
       let audioBlobToAttach: Blob | undefined = voiceAudioBlob || undefined;
+      let resolvedDuration = duration;
+
       if (enableVoiceover && voiceoverScript.trim() && !audioBlobToAttach) {
         try {
           setGenerationStatusText("Synthesizing voiceover audio track...");
@@ -1105,6 +930,25 @@ Generate the detailed promotional voiceover script now:`;
           }
         } catch (audioErr) {
           console.warn("Auto voiceover synthesis note:", audioErr);
+        }
+      }
+
+      if (audioBlobToAttach) {
+        const realAudioSec = await measureAudioBlobDuration(audioBlobToAttach);
+        if (realAudioSec > 0) {
+          setActualVoiceDurationSec(Number(realAudioSec.toFixed(1)));
+          if (durationMode === "auto") {
+            const autoBucket = pickBucketForSpeechDuration(realAudioSec);
+            resolvedDuration = Math.max(autoBucket, Math.ceil(realAudioSec + 0.9));
+            if (resolvedDuration <= 60) {
+              resolvedDuration = autoBucket;
+            }
+          } else if (realAudioSec > durationMode - 0.5) {
+            toast.warning(
+              `Voiceover (${realAudioSec.toFixed(1)}s) is longer than your selected ${durationMode}s duration. Video will finish speaking cleanly without cutting final words; use "Shorten Script with AI" to fit ${durationMode}s.`,
+              { duration: 6000 }
+            );
+          }
         }
       }
 
@@ -1153,7 +997,7 @@ Generate the detailed promotional voiceover script now:`;
               apiKey: runwayKey,
               imageUrl: storedImageUrl,
               promptText: videoPrompt,
-              durationSeconds: duration,
+              durationSeconds: resolvedDuration,
               aspectRatio,
               onProgress: (pct, text) => {
                 setGenerationProgress(pct);
@@ -1184,7 +1028,7 @@ Generate the detailed promotional voiceover script now:`;
                 image: storedImageUrl,
                 provider: selectedProvider,
                 aspectRatio,
-                durationSeconds: duration,
+                durationSeconds: resolvedDuration,
                 motionStyle,
                 cameraMovement,
                 model: "gen4_turbo",
@@ -1226,19 +1070,55 @@ Generate the detailed promotional voiceover script now:`;
         }
       }
 
-      // 3. Client-side Motion & Camera Engine (high reliability fallback or when selected)
+      // 3. Synchronize audio with cloud video (if returned) OR render via Client-side Motion & Camera Engine
+      let actualRenderedDuration = resolvedDuration;
+      if (finalVideoUrl && audioBlobToAttach && !finalBlob) {
+        try {
+          setGenerationStatusText("Synchronizing voiceover audio with AI video...");
+          const dlRes = await fetch(finalVideoUrl);
+          if (dlRes.ok) {
+            const rawCloudBlob = await dlRes.blob();
+            const b64 = voiceAudioBase64 || (await new Promise<string>((resolve) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(String(reader.result || ""));
+              reader.readAsDataURL(audioBlobToAttach);
+            }));
+            const targetW = resolution === "1080p" ? (aspectRatio === "16:9" ? 1920 : 1080) : (aspectRatio === "16:9" ? 1280 : 720);
+            const targetH = resolution === "1080p" ? (aspectRatio === "9:16" ? 1920 : 1080) : (aspectRatio === "9:16" ? 1280 : 720);
+            const realSec = actualVoiceDurationSec || scriptTiming.estimatedSpeechSeconds;
+            const syncedDurMs = Math.max(resolvedDuration, Math.ceil(realSec + 0.9)) * 1000;
+            const muxedBlob = await createPromoVideoWithAudio({
+              videoBlob: rawCloudBlob,
+              voiceAudioBase64: b64,
+              width: targetW,
+              height: targetH,
+              durationMs: syncedDurMs,
+              minDurationMs: 5000,
+              maxDurationMs: 90000,
+              fitMode: "contain",
+            });
+            finalBlob = muxedBlob;
+            finalVideoUrl = URL.createObjectURL(muxedBlob);
+            actualRenderedDuration = Math.round(syncedDurMs / 1000);
+          }
+        } catch (muxErr) {
+          console.warn("Cloud video audio sync note (keeping cloud video URL):", muxErr);
+        }
+      }
+
       if (!finalVideoUrl) {
-        setGenerationStatusText("Generating motion frames with high-speed engine...");
+        setGenerationStatusText("Generating motion frames synced to voiceover timing...");
         const result = await generateVideoFromImage({
           imageUrl: imagePreviewUrl,
           prompt: videoPrompt,
-          durationSeconds: duration,
+          durationSeconds: resolvedDuration,
           aspectRatio,
           resolution,
           motionStyle,
           cameraMovement,
           framingMode,
           audioBlob: audioBlobToAttach,
+          backgroundMusic,
           onProgress: (pct, text) => {
             setGenerationProgress(pct);
             setGenerationStatusText(text);
@@ -1247,6 +1127,7 @@ Generate the detailed promotional voiceover script now:`;
 
         finalBlob = result.videoBlob;
         finalVideoUrl = result.videoUrl;
+        actualRenderedDuration = Math.round(result.duration);
         usedProvider = "high_speed_mp4";
         usedModel = `${motionStyle} (${cameraMovement}) • ${framingMode === "contain_blur" ? "Smart Contain" : framingMode === "smart_crop" ? "Smart Crop" : "Letterbox"}`;
       }
@@ -1261,7 +1142,7 @@ Generate the detailed promotional voiceover script now:`;
         video_prompt: videoPrompt,
         provider: usedProvider,
         model: usedModel,
-        duration,
+        duration: actualRenderedDuration,
         aspect_ratio: aspectRatio,
         motion_style: motionStyle,
         camera_movement: cameraMovement,
@@ -1768,12 +1649,19 @@ Generate the detailed promotional voiceover script now:`;
                   </Label>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-[10px] text-muted-foreground font-mono">
-                      {voiceoverScript.trim().split(/\s+/).filter(Boolean).length} words
+                      {scriptTiming.wordCount} words
+                      {!scriptTiming.isEmpty && ` • ~${effectiveSpeechSeconds.toFixed(1)}s voice`}
                     </span>
                     <span className="text-[10px] text-muted-foreground">•</span>
-                    <span className="text-[10px] text-primary font-medium">
-                      Target: {duration === 5 ? "10–12" : duration === 10 ? "20–25" : duration === 15 ? "30–40" : duration === 30 ? "65–75" : "130–150"} words ({duration}s)
-                    </span>
+                    {durationMode === "auto" ? (
+                      <Badge variant="secondary" className="text-[10px] h-5 px-1.5 font-medium text-primary">
+                        Auto Video: {duration}s
+                      </Badge>
+                    ) : (
+                      <span className={`text-[10px] font-medium ${!durationFit.fits ? "text-amber-600 dark:text-amber-400" : "text-primary"}`}>
+                        Target: {DURATION_WORD_BOUNDS[durationMode].minWords}–{DURATION_WORD_BOUNDS[durationMode].maxWords} words ({durationMode}s)
+                      </span>
+                    )}
                     {voiceoverScript.trim() && (
                       <>
                         <Button
@@ -1832,6 +1720,7 @@ Generate the detailed promotional voiceover script now:`;
                     setVoiceoverScript(e.target.value);
                     setVoiceAudioBase64(null);
                     setVoiceAudioBlob(null);
+                    setActualVoiceDurationSec(null);
                   }}
                   dir={isRtlLanguage(voiceoverLanguage) ? "rtl" : "ltr"}
                   rows={4}
@@ -1840,6 +1729,47 @@ Generate the detailed promotional voiceover script now:`;
                     isRtlLanguage(voiceoverLanguage) ? "text-right font-sans text-sm" : "font-sans"
                   }`}
                 />
+
+                {/* Too Long Script Warning + AI Shortening Offer */}
+                {durationMode !== "auto" && !durationFit.fits && (
+                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs space-y-2">
+                    <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
+                      <AlertCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                      <div className="leading-relaxed">
+                        <span className="font-semibold">
+                          Script (~{effectiveSpeechSeconds.toFixed(1)}s) is too long for a {durationMode}s video
+                        </span>{" "}
+                        (exceeds natural pace by ~{durationFit.overflowSeconds}s). To keep natural speech without cutting off words, shorten the script with AI or switch to Auto duration ({durationFit.recommendedDuration}s).
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pl-6">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        className="h-6 text-[11px] px-2 gap-1"
+                        onClick={handleShortenVoiceScript}
+                        disabled={isShorteningScript}
+                      >
+                        {isShorteningScript ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        Shorten Script with AI ({durationMode}s)
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 text-[11px] px-2"
+                        onClick={() => setDurationMode("auto")}
+                      >
+                        Switch to Auto ({durationFit.recommendedDuration}s)
+                      </Button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Voice Audio Ready Indicator */}
                 {voiceAudioBase64 && (
@@ -1859,7 +1789,7 @@ Generate the detailed promotional voiceover script now:`;
                         onClick={() => {
                           try {
                             if (voicePreviewAudioRef.current) voicePreviewAudioRef.current.pause();
-                            const audio = new Audio(`data:audio/mpeg;base64,${voiceAudioBase64}`);
+                            const audio = new Audio(toAudioDataUri(voiceAudioBase64));
                             voicePreviewAudioRef.current = audio;
                             audio.play();
                           } catch (e) {
@@ -1987,18 +1917,41 @@ Generate the detailed promotional voiceover script now:`;
                 </div>
               </div>
 
-              {/* Duration and resolution controls */}
-              <div className="grid grid-cols-2 gap-3 pt-2 border-t">
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Duration</Label>
-                  <div className="grid grid-cols-4 gap-1">
-                    {[5, 15, 30, 60].map((d) => (
+              {/* Duration, Resolution and Background Music controls */}
+              <div className="space-y-3 pt-2 border-t">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-[11px] text-muted-foreground flex items-center gap-1">
+                      <Clock className="h-3 w-3 text-primary" />
+                      Video Duration
+                    </Label>
+                    <span className="text-[10px] text-primary font-medium">
+                      {durationMode === "auto"
+                        ? scriptTiming.isEmpty
+                          ? "Auto (Default • selects from script)"
+                          : `Auto → ${duration}s (matches ~${effectiveSpeechSeconds.toFixed(1)}s script)`
+                        : `Fixed: ${durationMode}s`}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setDurationMode("auto")}
+                      className={`py-1.5 px-1 text-[11px] rounded border text-center font-medium transition-colors ${
+                        durationMode === "auto"
+                          ? "bg-primary text-primary-foreground border-primary font-semibold shadow-xs"
+                          : "border-border text-muted-foreground bg-card hover:border-primary/40"
+                      }`}
+                    >
+                      Auto{durationMode === "auto" ? ` (${duration}s)` : ""}
+                    </button>
+                    {FIXED_DURATION_OPTIONS.map((d) => (
                       <button
                         key={d}
                         type="button"
-                        onClick={() => setDuration(d)}
-                        className={`py-1 text-xs rounded border text-center font-medium transition-colors ${
-                          duration === d
+                        onClick={() => setDurationMode(d)}
+                        className={`py-1.5 text-xs rounded border text-center font-medium transition-colors ${
+                          durationMode === d
                             ? "bg-primary text-primary-foreground border-primary font-semibold shadow-xs"
                             : "border-border text-muted-foreground bg-card hover:border-primary/40"
                         }`}
@@ -2009,17 +1962,36 @@ Generate the detailed promotional voiceover script now:`;
                   </div>
                 </div>
 
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Resolution</Label>
-                  <Select value={resolution} onValueChange={(v: "720p" | "1080p") => setResolution(v)}>
-                    <SelectTrigger className="h-7 text-xs bg-background">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="720p">720p HD (Fast)</SelectItem>
-                      <SelectItem value="1080p">1080p Full HD</SelectItem>
-                    </SelectContent>
-                  </Select>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">Resolution</Label>
+                    <Select value={resolution} onValueChange={(v: "720p" | "1080p") => setResolution(v)}>
+                      <SelectTrigger className="h-7 text-xs bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="720p">720p HD (Fast)</SelectItem>
+                        <SelectItem value="1080p">1080p Full HD</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">Background Music</Label>
+                    <Select
+                      value={backgroundMusic}
+                      onValueChange={(v: BackgroundMusicStyle) => setBackgroundMusic(v)}
+                    >
+                      <SelectTrigger className="h-7 text-xs bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="soft_corporate">Soft Ambient (Auto-Ducked)</SelectItem>
+                        <SelectItem value="upbeat_promo">Upbeat Promo (Auto-Ducked)</SelectItem>
+                        <SelectItem value="none">Voice Only (No Music)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               </div>
               <AspectRatioSelector value={aspectRatio} onChange={setAspectRatio} />
@@ -2380,7 +2352,7 @@ Generate the detailed promotional voiceover script now:`;
       <DirectSocialPostDialog
         open={isSocialPostOpen}
         onOpenChange={setIsSocialPostOpen}
-        initialContent={videoPrompt}
+        initialContent={voiceoverScript.trim() || customInstructions.trim() || videoPrompt}
         initialImageUrl={imagePreviewUrl || undefined}
         initialVideoUrl={generatedVideoUrl || undefined}
         initialMediaType="video"

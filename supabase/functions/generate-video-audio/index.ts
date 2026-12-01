@@ -196,7 +196,9 @@ serve(async (req) => {
       };
 
       try {
-        const targetVoice = ELEVENLABS_VOICE_MAP[voiceId] || voiceId || DEFAULT_VOICE_ID;
+        const targetVoice =
+          ELEVENLABS_VOICE_MAP[voiceId] ||
+          (voiceGender === "male" ? "JBFqnCBsd6RMkjVDRZzb" : "21m00Tcm4TlvDq8ikWAM");
         const r = await fetch(
           `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}?output_format=mp3_44100_128`,
           {
@@ -230,7 +232,9 @@ serve(async (req) => {
     // Voiceover generation (TTS)
     if (trimmedVoice) {
       try {
-        const targetVoice = ELEVENLABS_VOICE_MAP[voiceId] || voiceId || DEFAULT_VOICE_ID;
+        const targetVoice =
+          ELEVENLABS_VOICE_MAP[voiceId] ||
+          (voiceGender === "male" ? "JBFqnCBsd6RMkjVDRZzb" : "21m00Tcm4TlvDq8ikWAM");
         const ttsRes = await fetch(
           `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}?output_format=mp3_44100_128`,
           {

@@ -1,4 +1,6 @@
 import { supabase } from "@/integrations/supabase/client";
+import { stripEmojisForSpeech } from "@/lib/voiceTiming";
+import { transformAudioToMaleVoice } from "@/lib/voiceGenderProcessor";
 
 export interface VoiceSynthesisOptions {
   text: string;
@@ -91,13 +93,13 @@ async function synthesizeClientFallback(text: string, langCode: string): Promise
   for (const s of sentences) {
     const trimmed = s.trim();
     if (!trimmed) continue;
-    if (trimmed.length <= 80) {
+    if (trimmed.length <= 155) {
       chunks.push(trimmed);
     } else {
       const words = trimmed.split(/\s+/);
       let cur = "";
       for (const w of words) {
-        if ((cur + " " + w).trim().length <= 80) {
+        if ((cur + " " + w).trim().length <= 155) {
           cur = (cur + " " + w).trim();
         } else {
           if (cur) chunks.push(cur);
@@ -169,29 +171,55 @@ export async function synthesizeVoiceAudio(
   options: VoiceSynthesisOptions
 ): Promise<VoiceSynthesisResult> {
   const { text, language, voiceGender = "female", voiceId, elevenLabsKey } = options;
-  const trimmed = text.trim();
+  const trimmed = stripEmojisForSpeech(text) || text.trim();
   if (!trimmed) throw new Error("Voiceover text is empty");
 
   const langCode = resolveLangCode(language, trimmed);
+  const resolvedVoiceId =
+    voiceId ||
+    (voiceGender === "male"
+      ? `${langCode}-male-1`
+      : `${langCode}-female-1`);
+  const effectiveKey =
+    elevenLabsKey ||
+    (typeof window !== "undefined" ? localStorage.getItem("elevenlabs_api_key")?.trim() || undefined : undefined);
 
   // 1. Try Supabase Edge Function generate-video-audio
+  //    Do NOT force action: "free_tts" so DB/server ElevenLabs keys can generate native Male voices too!
   try {
     const res = await supabase.functions.invoke("generate-video-audio", {
       body: {
         voiceText: trimmed,
-        voiceId,
+        voiceId: resolvedVoiceId,
         language,
         voiceGender,
-        action: elevenLabsKey ? undefined : "free_tts",
-        apiKey: elevenLabsKey || undefined,
+        apiKey: effectiveKey || undefined,
       },
     });
 
     if (res.data?.voiceAudio) {
+      const notice = String(res.data.voiceNotice || "");
+      const usedNativeGoogleTts =
+        langCode === "gu" ||
+        langCode === "ur" ||
+        notice.toLowerCase().includes("native") ||
+        (!effectiveKey && !notice && false);
+
+      let audioBase64: string = res.data.voiceAudio;
+
+      // Google translate_tts ONLY has female voices across Hindi, Gujarati, Urdu, Arabic & English.
+      // When Male gender is selected and native Google TTS was used, apply time-preserving Male baritone shift!
+      if (voiceGender === "male" && (usedNativeGoogleTts || notice.length > 0)) {
+        audioBase64 = await transformAudioToMaleVoice(audioBase64);
+      }
+
       return {
-        audioBase64: res.data.voiceAudio,
-        provider: langCode === "gu" || langCode === "ur" ? "native-google" : (elevenLabsKey ? "elevenlabs" : "native-google"),
-        notice: res.data.voiceNotice,
+        audioBase64,
+        provider: usedNativeGoogleTts ? "native-google" : "elevenlabs",
+        notice:
+          voiceGender === "male" && usedNativeGoogleTts
+            ? `Male ${langCode.toUpperCase()} voiceover synthesized.`
+            : res.data.voiceNotice,
       };
     } else if (res.data?.error) {
       console.warn("generate-video-audio returned notice:", res.data.error);
@@ -200,11 +228,15 @@ export async function synthesizeVoiceAudio(
     console.warn("Supabase edge function generate-video-audio error:", edgeErr);
   }
 
-  // 2. Client-side verified fallback
-  const base64Audio = await synthesizeClientFallback(trimmed, langCode);
+  // 2. Client-side verified fallback (Google TTS female -> transformed to Male when voiceGender === "male")
+  let base64Audio = await synthesizeClientFallback(trimmed, langCode);
+  if (voiceGender === "male") {
+    base64Audio = await transformAudioToMaleVoice(base64Audio);
+  }
+
   return {
     audioBase64: base64Audio,
     provider: "native-google",
-    notice: `Synthesized with authentic ${langCode.toUpperCase()} speech engine.`,
+    notice: `Synthesized with ${voiceGender === "male" ? "Male" : "Female"} ${langCode.toUpperCase()} speech engine.`,
   };
 }

@@ -86,6 +86,7 @@ import {
   getStoredPollinationsApiKey,
 } from "@/lib/pollinationsKey";
 import { synthesizeVoiceAudio, validateScriptForLanguage } from "@/lib/voiceSynthesis";
+import { base64ToAudioBlob, detectAudioMimeType, toAudioDataUri } from "@/lib/voiceGenderProcessor";
 import {
   DEFAULT_LEGACY_POLLINATIONS_MODEL,
   POLLINATIONS_MODELS,
@@ -568,7 +569,7 @@ export default function AiTemplate() {
       if (synthResult.audioBase64) {
         setVideoVoiceoverAudio(synthResult.audioBase64);
         setVideoVoiceoverScript(text);
-        const audio = new Audio(`data:audio/mpeg;base64,${synthResult.audioBase64}`);
+        const audio = new Audio(toAudioDataUri(synthResult.audioBase64));
         voicePreviewAudioRef.current = audio;
         audio.onended = () => setIsPreviewingVoice(false);
         audio.onerror = () => {
@@ -576,7 +577,7 @@ export default function AiTemplate() {
           toast.error("Audio playback error");
         };
         await audio.play();
-        toast.success(`Playing native ${langObj?.nativeName || "voice"} preview`);
+        toast.success(`Playing ${voiceGender === "male" ? "Male" : "Female"} ${langObj?.nativeName || "voice"} preview`);
       } else {
         throw new Error("Unable to synthesize audio. Check network connection or API Setup.");
       }
@@ -615,20 +616,17 @@ export default function AiTemplate() {
         throw new Error("Could not synthesize audio for download");
       }
 
-      const cleanBase64 = (audioBase64.includes(",") ? audioBase64.split(",")[1] : audioBase64).replace(/\s+/g, "");
-      const binary = atob(cleanBase64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      const blob = new Blob([bytes], { type: "audio/mpeg" });
+      const blob = base64ToAudioBlob(audioBase64);
+      const ext = detectAudioMimeType(audioBase64) === "audio/wav" ? "wav" : "mp3";
       const blobUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = blobUrl;
-      link.download = `voiceover-${voiceoverLanguage}-${voiceGender}-${Date.now()}.mp3`;
+      link.download = `voiceover-${voiceoverLanguage}-${voiceGender}-${Date.now()}.${ext}`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
-      toast.success("Voice audio downloaded (.mp3)");
+      toast.success(`Voice audio downloaded (.${ext})`);
     } catch (err: any) {
       console.error("Voice download error:", err);
       toast.error(err.message || "Failed to download voiceover");
@@ -2130,7 +2128,10 @@ Get started with ${brandName} today!`;
             maxTokens: 4096,
           });
 
-          const text = res.content || "";
+          const rawText = (res.content || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+          const text = rawText
+            .replace(/^\s*(?:#{1,4}\s*)?\*{0,2}TEMPLATE\*{0,2}\s*:\*{0,2}/gim, "TEMPLATE:")
+            .replace(/^\s*(?:#{1,4}\s*)?\*{0,2}IMAGE_PROMPT\*{0,2}\s*:\*{0,2}/gim, "IMAGE_PROMPT:");
           const templateMatch = text.match(/TEMPLATE:\s*([\s\S]*?)(?=IMAGE_PROMPT:|$)/i);
           const imagePromptMatch = text.match(/IMAGE_PROMPT:\s*([\s\S]*?)$/i);
 
@@ -3027,7 +3028,7 @@ Get started with ${brandName} today!`;
                           onClick={() => {
                             try {
                               if (voicePreviewAudioRef.current) voicePreviewAudioRef.current.pause();
-                              const audio = new Audio(`data:audio/mpeg;base64,${videoVoiceoverAudio}`);
+                              const audio = new Audio(toAudioDataUri(videoVoiceoverAudio));
                               voicePreviewAudioRef.current = audio;
                               audio.play();
                             } catch (e) {
